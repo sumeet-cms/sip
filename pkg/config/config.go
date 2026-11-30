@@ -169,6 +169,10 @@ type Config struct {
 	Experimental struct {
 		// InboundWaitACK forces SIP to wait for an ACK to 200 OK before proceeding with the call.
 		InboundWaitACK bool `yaml:"inbound_wait_ack"`
+		// AnswerImmediately answers every inbound call that needs no PIN as soon as it has joined the
+		// room, instead of ringing until the room has a track to subscribe to. A dispatch rule can ask
+		// for this per call with the participant attribute "daakia.answer_immediately": "true".
+		AnswerImmediately bool `yaml:"answer_immediately"`
 	} `yaml:"experimental"`
 }
 

@@ -981,6 +981,36 @@ func TestInboundCallStatusCode(t *testing.T) {
 			"the caller received the 200 OK, so that is the status the record must carry")
 	})
 
+	// A dispatch rule with daakia.answer_immediately answers even though the room never has a
+	// track to subscribe to (a meeting where everyone is muted).
+	t.Run("AnswerImmediatelyAttribute", func(t *testing.T) {
+		initTest(t, newTestRoomConfig(&testRoomConfig{ringForever: true}))
+		st.serviceTest.Handler.(*TestHandler).DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
+			return CallDispatch{
+				Result: DispatchAccept,
+				Room: RoomConfig{RoomName: testRoomName, Participant: ParticipantConfig{
+					Attributes: map[string]string{attrAnswerImmediately: "true"},
+				}},
+				RingingTimeout: 5 * time.Second,
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		call := newTestCall(st.TestUA, false)
+		req, localSDP, err := call.Invite(nil)
+		require.NoError(t, err)
+		call.SetLocalSDP(localSDP)
+
+		tx, err := st.TestUA.Client.TransactionRequest(req)
+		require.NoError(t, err)
+		defer tx.Terminate()
+
+		res := getFinalResponseOrFail(t, ctx, tx)
+		require.Equal(t, sip.StatusCode(200), res.StatusCode, "the call is answered without a subscription")
+	})
+
 	for _, tc := range []struct {
 		name     string
 		override livekit.SIPStatusCode

@@ -1269,6 +1269,8 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	}
 
 	p := &disp.Room.Participant
+	// Read before the SIP headers are mapped onto the attributes, so only the dispatch rule sets it.
+	answerImmediately := conf.Experimental.AnswerImmediately || p.Attributes[attrAnswerImmediately] == "true"
 	p.Attributes = HeadersToAttrs(p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
 	if disp.MaxCallDuration <= 0 || disp.MaxCallDuration > maxCallDuration {
 		disp.MaxCallDuration = maxCallDuration
@@ -1324,6 +1326,10 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 			if ok, err := c.waitAnswer(ctx, disp.RingingTimeout, timeoutStatus); !ok {
 				return err // already sent a response. Could be success if caller hung up
 			}
+		} else if answerImmediately {
+			// A meeting whose people all have their mic and camera off has no track to subscribe
+			// to, so waiting would ring until the timeout. Their tracks reach the caller once published.
+			c.log().Infow("Answering without waiting for track subscription(s)")
 		} else {
 			c.log().Infow("Waiting for track subscription(s)")
 			// For dispatches without pin, we first wait for LK participant to become available,
