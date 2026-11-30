@@ -179,10 +179,14 @@ type VideoConfig struct {
 	// MaxBitrateKbps is the most video bitrate we ask SIP endpoints to send (b=AS / b=TIAS). Default 2048.
 	MaxBitrateKbps int `yaml:"max_bitrate_kbps"`
 	// Layout is what SIP endpoints see of the room:
-	//   "speaker" (default): the active speaker's camera, forwarded without transcoding.
+	//   "auto" (default): "speaker" in a 1:1 call (2 people in the room, whether SIP/H.323 endpoints
+	//   or WebRTC users), "grid" while 3 or more people are in it. Agents, egress and ingress don't
+	//   count. Needs the composite image; otherwise it is "speaker".
+	//   "speaker": the active speaker's camera, forwarded without transcoding.
 	//   "grid": every camera composed into one picture (needs a build with the gst tag).
+	// Unknown values mean "speaker".
 	// Endpoints limited to H.264 packetization mode 0 cannot take forwarded video: they get the grid
-	// in either layout, when available.
+	// in every layout, when available.
 	Layout string `yaml:"layout"`
 	// Composite configures the grid picture.
 	Composite VideoCompositeConfig `yaml:"composite"`
@@ -195,6 +199,9 @@ type VideoCompositeConfig struct {
 	FPS    int `yaml:"fps"`    // default 15
 	// HWAccel is "auto" (default), "vaapi", "nvenc" or "none".
 	HWAccel string `yaml:"hw_accel"`
+	// MaxTiles is the most tiles in the grid (default 9, at least 2). With more participants,
+	// the last tile shows "+N" and the most recent speakers get the others.
+	MaxTiles int `yaml:"max_tiles"`
 }
 
 // RegistrarConfig configures the SIP registrar.
@@ -220,6 +227,42 @@ type RegistrarConfig struct {
 	Auth       RegistrarAuthConfig `yaml:"auth"`
 	NonceTTL   time.Duration       `yaml:"nonce_ttl"` // default 5m
 	FailedAuth FailedAuthConfig    `yaml:"failed_auth"`
+
+	// H323 makes the service an H.323 gatekeeper too: H.323 endpoints register extensions of the
+	// same domain, sharing accounts and the binding store with SIP.
+	H323 GatekeeperConfig `yaml:"h323"`
+}
+
+// GatekeeperConfig configures the H.323 gatekeeper (H.225.0 RAS) and H.323 calls.
+type GatekeeperConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// GatekeeperID is the gatekeeperIdentifier sent to endpoints. Default: registrar.domain.
+	GatekeeperID string `yaml:"gatekeeper_id"`
+	// RASPort is the UDP port of RAS. Default 1719.
+	RASPort int `yaml:"ras_port"`
+	// MulticastDiscovery answers gatekeeper discovery sent to 224.0.1.41:1718.
+	MulticastDiscovery bool `yaml:"multicast_discovery"`
+
+	DefaultTTL int `yaml:"default_ttl"` // seconds, when the endpoint asks none; default 300
+	MinTTL     int `yaml:"min_ttl"`     // shorter requests are raised to it; default 30
+	MaxTTL     int `yaml:"max_ttl"`     // default 3600
+	// NATMaxTTL caps registrations from behind NAT (source address differs from the RAS address
+	// the endpoint declares), so its keepalives hold the NAT binding open. Default 120.
+	NATMaxTTL int `yaml:"nat_max_ttl"`
+	// H46018TTL caps registrations from behind NAT of endpoints that use H.460.18 (NAT traversal
+	// of call signalling), so their keepalives hold open the NAT binding through which we tell
+	// them about incoming calls. 5 to 30 seconds; default 20.
+	H46018TTL int `yaml:"h46018_ttl"`
+	// TimestampWindow is how far an H.235 token's timestamp may be from our clock. Default 5m.
+	TimestampWindow time.Duration `yaml:"timestamp_window"`
+
+	// CallPort is the TCP port of H.225.0 call signalling: registered endpoints call rooms and
+	// extensions through it, and endpoints behind NAT connect to it for calls to them
+	// (H.460.18). Default 1720.
+	CallPort int `yaml:"call_port"`
+	// DisableCalls keeps H.323 to registration only: admission requests are refused and
+	// nothing listens on CallPort.
+	DisableCalls bool `yaml:"disable_calls"`
 }
 
 // RegistrarAuthConfig selects how registering devices are authenticated.
@@ -248,6 +291,9 @@ const (
 
 func (r *RegistrarConfig) applyDefaults() error {
 	if !r.Enabled {
+		if r.H323.Enabled {
+			return fmt.Errorf("registrar.h323 needs the registrar: set registrar.enabled")
+		}
 		return nil
 	}
 	if r.Domain == "" {
@@ -290,6 +336,28 @@ func (r *RegistrarConfig) applyDefaults() error {
 		return fmt.Errorf("unknown registrar.auth.mode %q", r.Auth.Mode)
 	}
 	defDur(&r.Auth.Timeout, 3*time.Second)
+	if g := &r.H323; g.Enabled {
+		if g.GatekeeperID == "" {
+			g.GatekeeperID = r.Domain
+		}
+		if n := len([]rune(g.GatekeeperID)); n > 128 {
+			return fmt.Errorf("registrar.h323.gatekeeper_id is longer than 128 characters")
+		}
+		def(&g.RASPort, 1719)
+		def(&g.CallPort, 1720)
+		def(&g.DefaultTTL, 300)
+		def(&g.MinTTL, 30)
+		def(&g.MaxTTL, 3600)
+		def(&g.NATMaxTTL, 120)
+		def(&g.H46018TTL, 20)
+		g.H46018TTL = min(max(g.H46018TTL, 5), 30)
+		if g.MaxTTL < g.MinTTL {
+			g.MaxTTL = g.MinTTL
+		}
+		g.DefaultTTL = min(max(g.DefaultTTL, g.MinTTL), g.MaxTTL)
+		g.NATMaxTTL = min(max(g.NATMaxTTL, g.MinTTL), g.MaxTTL)
+		defDur(&g.TimestampWindow, 5*time.Minute)
+	}
 	if len(r.Auth.Algorithms) == 0 {
 		r.Auth.Algorithms = []string{"MD5"}
 	}

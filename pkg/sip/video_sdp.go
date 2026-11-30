@@ -70,6 +70,9 @@ type VideoLayout string
 const (
 	VideoLayoutSpeaker VideoLayout = "speaker"
 	VideoLayoutGrid    VideoLayout = "grid"
+	// VideoLayoutAuto, the default, forwards the other side's camera in a 1:1 call (SIP, H.323 or
+	// WebRTC) and sends the grid while 3 or more people are in the room.
+	VideoLayoutAuto VideoLayout = "auto"
 )
 
 func (o *VideoOptions) bitrateKbps() int {
@@ -165,6 +168,9 @@ type VideoFeedback struct {
 // VideoConfig is the negotiated video stream of a call.
 type VideoConfig struct {
 	PayloadType uint8
+	// ReceivePayloadType is the payload type the peer sends, when it differs from PayloadType
+	// (H.323 lets each direction choose its own); 0 when the same.
+	ReceivePayloadType uint8
 	// Params is what the peer declared for the payload type: its receive capabilities, which cap what we send.
 	Params   H264Params
 	Feedback VideoFeedback
@@ -177,6 +183,14 @@ type VideoConfig struct {
 	// PeerDirection is the peer's direction for the stream.
 	PeerDirection psdp.Direction
 	Crypto        *srtp.Config
+}
+
+// receivePT is the payload type of the video the peer sends.
+func (c *VideoConfig) receivePT() uint8 {
+	if c.ReceivePayloadType != 0 {
+		return c.ReceivePayloadType
+	}
+	return c.PayloadType
 }
 
 // PeerSends reports whether the peer sends us video.

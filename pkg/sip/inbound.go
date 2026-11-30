@@ -49,6 +49,7 @@ import (
 	"github.com/livekit/sipgo/sip"
 
 	"github.com/livekit/sip/pkg/config"
+	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/stats"
 )
 
@@ -593,10 +594,14 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		cc.log = log
 		// Route by the Request-URI (RFC 3261 §16), and only to extensions of our domain.
 		if callee, ok := cm.registrar.ExtensionOf(req.Recipient); ok {
-			if bindings, err := cm.registrar.Lookup(ctx, callee); err != nil {
+			if all, err := cm.extensionBindings(ctx, callee); err != nil {
 				log.Warnw("cannot look up extension", err, "extension", callee)
-			} else if len(bindings) > 0 {
-				pbx = cm.newPBXCall(log, caller, callee, bindings, req.Source(), string(cc.ID()))
+			} else if len(all) > 0 {
+				// Its SIP and H.323 devices ring together.
+				src := req.Source()
+				pbx = cm.newPBXCall(log, caller, callee, all, func(b *registrar.Binding) bool {
+					return b.IsSIP() && b.Received == src
+				}, string(cc.ID()))
 			}
 		}
 	}

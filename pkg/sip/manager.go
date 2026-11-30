@@ -32,6 +32,7 @@ import (
 	"github.com/livekit/sipgo/transport"
 
 	"github.com/livekit/sip/pkg/config"
+	"github.com/livekit/sip/pkg/h323/call"
 	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/sealer"
 	"github.com/livekit/sip/pkg/stats"
@@ -46,6 +47,9 @@ type CallManager interface {
 	ActiveCalls() ActiveCalls
 	GetCallForwardingInfo(callID string, headers []string) (*CallForwardingInfo, error)
 	Stop()
+
+	// ServeH323 answers H.323 calls into rooms until the listener is closed.
+	ServeH323(l *call.Listener, dir H323Directory) error
 
 	// SIP Handlers
 	HandleInvite(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
@@ -82,6 +86,9 @@ type callManager struct {
 	closing            core.Fuse
 	cmu                sync.RWMutex
 	byLocalTag         map[LocalTag]*inboundCall
+	h323Calls          map[LocalTag]*h323Call
+	h323Outbound       map[LocalTag]*h323OutboundCall
+	h323               *h323Env // set once H.323 calls are served
 	activeCalls        map[LocalTag]*outboundCall
 	provisionalInvites *expirable.LRU[[2]string, LocalTag]
 	rejectedInvites    *expirable.LRU[[2]string, rejectedInviteResponse]
@@ -171,6 +178,8 @@ func newCallManager(tr SIPTransport, cli *Client, region string, conf *config.Co
 		sealer:             sealer,
 		getRoom:            DefaultGetRoomFunc,
 		byLocalTag:         make(map[LocalTag]*inboundCall),
+		h323Calls:          make(map[LocalTag]*h323Call),
+		h323Outbound:       make(map[LocalTag]*h323OutboundCall),
 		activeCalls:        make(map[LocalTag]*outboundCall),
 		pendingTransfers:   make(map[LocalTag]*PendingTransfer),
 		provisionalInvites: expirable.NewLRU[[2]string, LocalTag](maxCallCache, nil, callCacheTTL),
@@ -218,11 +227,19 @@ func (cm *callManager) ActiveCalls() ActiveCalls {
 		}
 		return string(v.cc.id)
 	})
+	h323Samples, h323Total := sampleMap(5, cm.h323Calls, func(v *h323Call) string {
+		return string(v.id)
+	})
+	inboundSamples = append(inboundSamples, h323Samples...)
+	h323OutSamples, h323OutTotal := sampleMap(5, cm.h323Outbound, func(v *h323OutboundCall) string {
+		return string(v.p.ID)
+	})
+	outboundSamples = append(outboundSamples, h323OutSamples...)
 	cm.cmu.RUnlock()
 
 	return ActiveCalls{
-		Inbound:   inboundTotal,
-		Outbound:  outboundTotal,
+		Inbound:   inboundTotal + h323Total,
+		Outbound:  outboundTotal + h323OutTotal,
 		SampleIDs: append(outboundSamples, inboundSamples...),
 	}
 }
@@ -236,7 +253,15 @@ func (cm *callManager) Stop() {
 	cm.activeCalls = make(map[LocalTag]*outboundCall)
 	calls := maps.Values(cm.byLocalTag)
 	cm.byLocalTag = make(map[LocalTag]*inboundCall)
+	h323Calls := maps.Values(cm.h323Calls)
+	h323Out := maps.Values(cm.h323Outbound)
 	cm.cmu.Unlock()
+	for _, c := range h323Calls {
+		c.Shutdown()
+	}
+	for _, c := range h323Out {
+		c.Shutdown()
+	}
 	for _, c := range outCalls {
 		c.Close(ctx)
 	}

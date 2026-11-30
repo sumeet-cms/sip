@@ -100,6 +100,33 @@ func (r *Registrar) ExtensionOf(uri sip.Uri) (string, bool) {
 	return uri.User, true
 }
 
+// AliasUser returns the user an H.323 alias names in our domain: the alias itself (a number or
+// name), or its user part when it is an address user@host whose host is our domain or one of
+// its aliases ("52798953@crc.daakia.ai", "h323:52798953@148.113.58.122"). A scheme (h323:,
+// sip:, sips:, tel:) is ignored. For an address of another domain it returns the alias
+// unchanged and false.
+func (r *Registrar) AliasUser(alias string) (user string, ours bool) {
+	s := alias
+	if i := strings.IndexByte(s, ':'); i > 0 {
+		switch strings.ToLower(s[:i]) {
+		case "h323", "sip", "sips", "tel":
+			s = s[i+1:]
+		}
+	}
+	at := strings.LastIndexByte(s, '@')
+	if at < 0 {
+		return s, s != ""
+	}
+	host := s[at+1:]
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if s[:at] == "" || !r.IsOurDomain(host) {
+		return alias, false
+	}
+	return s[:at], true
+}
+
 // AddAlias makes host address this registrar too: the node's own IP, so endpoints configured
 // with the server's address rather than its domain register without extra configuration.
 func (r *Registrar) AddAlias(host string) {
@@ -135,8 +162,17 @@ func (r *Registrar) IsRegisteredSource(ctx context.Context, user string, req *si
 	return false
 }
 
-// Lookup returns the live bindings of an extension.
+// Lookup returns the live SIP bindings of an extension: the devices a SIP call can ring.
 func (r *Registrar) Lookup(ctx context.Context, user string) ([]*Binding, error) {
+	bs, err := r.LookupAll(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	return SIPOnly(bs), nil
+}
+
+// LookupAll returns every live binding of an extension, SIP and H.323.
+func (r *Registrar) LookupAll(ctx context.Context, user string) ([]*Binding, error) {
 	return r.store.Get(ctx, AOR(user, r.conf.Domain), r.now())
 }
 
@@ -482,6 +518,7 @@ func (r *Registrar) HandleRegister(ctx context.Context, req *sip.Request, tx sip
 		return
 	}
 
+	bindings = SIPOnly(bindings) // H.323 devices of the extension are not listed in SIP
 	hdrs := make([]sip.Header, 0, len(bindings)+1)
 	for _, b := range bindings {
 		v := "<" + b.Contact + ">;expires=" + strconv.Itoa(b.RemainingSeconds(now))

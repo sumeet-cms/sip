@@ -18,8 +18,11 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -37,6 +40,9 @@ import (
 
 	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/errors"
+	"github.com/livekit/sip/pkg/gatekeeper"
+	h323call "github.com/livekit/sip/pkg/h323/call"
+	"github.com/livekit/sip/pkg/h323/h225"
 	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/sealer"
 	"github.com/livekit/sip/pkg/service"
@@ -117,9 +123,12 @@ func runService(ctx context.Context, c *cli.Command) error {
 		// as SIP endpoints do with their own large offers.
 		sipgotransport.UDPMTUSize = 65507
 	}
-	var managerOpts []sip.CallManagerOption
+	var (
+		managerOpts []sip.CallManagerOption
+		reg         *registrar.Registrar
+	)
 	if conf.Registrar.Enabled {
-		reg, err := registrar.New(conf.Registrar, conf.NodeID, conf.ApiSecret, registrar.NewRedisStore(rc), log)
+		reg, err = registrar.New(conf.Registrar, conf.NodeID, conf.ApiSecret, registrar.NewRedisStore(rc), log)
 		if err != nil {
 			return err
 		}
@@ -148,6 +157,46 @@ func runService(ctx context.Context, c *cli.Command) error {
 	if err = sipsrv.Start(); err != nil {
 		return err
 	}
+	if reg != nil && conf.Registrar.H323.Enabled {
+		gk, err := gatekeeper.New(reg, gatekeeper.NewRedisEndpointStore(rc), log)
+		if err != nil {
+			return err
+		}
+		var bind netip.Addr
+		if conf.ListenIP != "" {
+			if bind, err = netip.ParseAddr(conf.ListenIP); err != nil {
+				return fmt.Errorf("listen_ip: %w", err)
+			}
+		}
+		// Endpoints are told to reach the gatekeeper where they reach SIP.
+		if err = gk.Start(bind, sipsrv.GetServiceConfig().SignalingIP); err != nil {
+			return err
+		}
+		defer gk.Stop()
+
+		if !conf.Registrar.H323.DisableCalls {
+			// Registered H.323 endpoints call rooms: H.225.0 call signalling on the call port.
+			l, err := h323call.Listen(net.JoinHostPort(conf.ListenIP, strconv.Itoa(conf.Registrar.H323.CallPort)), h323call.Config{
+				Vendor:      h225.VendorIdentifier{ProductID: []byte("LiveKit SIP"), VersionID: []byte(version.Version)},
+				DisplayName: conf.Registrar.Domain,
+				// Callers that do not tunnel H.245 (Poly) connect to us for it.
+				H245Bind:      conf.ListenIP,
+				H245Advertise: sipsrv.GetServiceConfig().SignalingIP,
+			}, log.WithComponent("h323"))
+			if err != nil {
+				return fmt.Errorf("h323 call signalling: %w", err)
+			}
+			defer l.Close()
+			// Endpoints behind NAT connect to the call port for calls to them (H.460.18).
+			l.OnFacility(gk.OnFacility)
+			go func() {
+				if err := manager.ServeH323(l, h323Directory{gk}); err != nil {
+					log.Errorw("H.323 call signalling stopped", err)
+				}
+			}()
+			log.Infow("H.323 calls enabled", "callSignal", l.Addr().String(), "advertised", gk.CallSignalAddress().String())
+		}
+	}
 
 	go func() {
 		select {
@@ -162,6 +211,22 @@ func runService(ctx context.Context, c *cli.Command) error {
 
 	return svc.Run()
 }
+
+// h323Directory is the gatekeeper, as the SIP service's H.323 calls use it.
+type h323Directory struct {
+	gk *gatekeeper.Server
+}
+
+func (d h323Directory) CallerOf(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (sip.H323Caller, bool) {
+	c, ok := d.gk.CallerOf(ctx, src, callID, endpointID)
+	return sip.H323Caller{EndpointID: c.EndpointID, Extension: c.Extension}, ok
+}
+
+func (d h323Directory) Reach(ctx context.Context, endpointID string, callID h225.GUID) (net.Conn, error) {
+	return d.gk.Reach(ctx, endpointID, callID)
+}
+
+func (d h323Directory) CallSignalAddress() netip.AddrPort { return d.gk.CallSignalAddress() }
 
 func getConfig(c *cli.Command, initialize bool) (*config.Config, error) {
 	configFile := c.String("config")

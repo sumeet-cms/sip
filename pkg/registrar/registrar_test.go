@@ -129,6 +129,27 @@ func TestApplyRegister(t *testing.T) {
 		assert.Equal(t, 400, applyRegister(cur, req, testPolicy, now).Status, "wildcard needs Expires: 0")
 	})
 
+	t.Run("SIP leaves the extension's H.323 devices alone", func(t *testing.T) {
+		h323 := &Binding{AOR: "1001@crc.daakia.ai", Protocol: ProtocolH323, Contact: "h323:1001@10.0.0.5:1720",
+			DeviceID: "ep1", ExpiresAt: now.Add(time.Minute), RegisteredAt: now.Add(-time.Minute)}
+		cur := append(applyRegister(nil, regReq(pub), testPolicy, now).Bindings, h323)
+		require.Len(t, cur, 2)
+		assert.Equal(t, "h323:ep1", h323.Key())
+		assert.Len(t, SIPOnly(cur), 1)
+
+		req := regReq(ContactSpec{Wildcard: true})
+		req.CSeq = 2
+		req.Expires, req.HasExpires = 0, true
+		res := applyRegister(cur, req, testPolicy, now)
+		require.Equal(t, 200, res.Status)
+		require.Len(t, res.Bindings, 1)
+		assert.Equal(t, ProtocolH323, res.Bindings[0].Protocol)
+
+		other := contact("sip:1001@203.0.113.9:5060", "203.0.113.9")
+		res = applyRegister(cur, regReq(other), testPolicy, now)
+		require.Len(t, res.Bindings, 3)
+	})
+
 	t.Run("instance replaces the device's previous contact", func(t *testing.T) {
 		a := pub
 		a.Instance = "urn:uuid:a"
@@ -575,4 +596,27 @@ Content-Length: 0
 	assert.True(t, r.IsRegisteredSource(ctx, "2002", inv("198.51.100.7:40000")), "same IP, any port")
 	assert.False(t, r.IsRegisteredSource(ctx, "2002", inv("203.0.113.1:5060")), "someone else claiming 2002")
 	assert.False(t, r.IsRegisteredSource(ctx, "2003", inv("198.51.100.7:5060")), "not registered")
+}
+
+func TestAliasUser(t *testing.T) {
+	const testDomain = "crc.daakia.ai"
+	r := newTestRegistrar(t, nil) // its alias is 148.113.58.122
+	for _, c := range []struct {
+		alias, user string
+		ours        bool
+	}{
+		{"52798953", "52798953", true},
+		{"my-test-room", "my-test-room", true},
+		{"52798953@" + testDomain, "52798953", true},
+		{"52798953@" + strings.ToUpper(testDomain), "52798953", true},
+		{"h323:52798953@148.113.58.122", "52798953", true},
+		{"sip:1001@148.113.58.122:5060", "1001", true},
+		{"1001@other.example.com", "1001@other.example.com", false},
+		{"@" + testDomain, "@" + testDomain, false},
+		{"", "", false},
+	} {
+		user, ours := r.AliasUser(c.alias)
+		assert.Equal(t, c.user, user, c.alias)
+		assert.Equal(t, c.ours, ours, c.alias)
+	}
 }
