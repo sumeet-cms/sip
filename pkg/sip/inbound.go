@@ -567,6 +567,12 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		From:      ToSIPUri("", from),
 		To:        ToSIPUri("", to),
 	}
+	if callInfo.To != nil && callInfo.To.User == "" && cm.conf.DefaultCalledNumber != "" {
+		// Only our host was dialed: route it as a call to the default number.
+		callInfo.To.User = cm.conf.DefaultCalledNumber
+		log = log.WithValues("defaultCalledNumber", cm.conf.DefaultCalledNumber)
+		log.Infow("call without a number, routed to the default number")
+	}
 	rheaders := cc.RemoteHeaders()
 	cm.handler.OnInboundInfo(log, callInfo, rheaders)
 	for _, h := range rheaders {

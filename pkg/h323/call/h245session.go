@@ -115,7 +115,7 @@ func (s *h245Session) tcs(codecs []h245.AudioCodec) []byte {
 	s.used = true
 	local := s.local
 	s.mu.Unlock()
-	tcs := &h245.TerminalCapabilitySet{SeqNum: seq, TelephoneEventPT: telephoneEventPT, Audio: audioOf(codecs, 30)}
+	tcs := &h245.TerminalCapabilitySet{SeqNum: seq, TelephoneEventPT: telephoneEventPT, UserInput: true, Audio: audioOf(codecs, 30)}
 	if local != nil && local.Video != nil {
 		tcs.Video = []h245.H264{local.Video.Receive}
 	}

@@ -15,6 +15,7 @@
 package h245
 
 import (
+	"bytes"
 	"encoding/hex"
 	"net/netip"
 	"testing"
@@ -188,4 +189,25 @@ func TestFastStart(t *testing.T) {
 	require.True(t, back[1].Forward.Null)
 	require.Nil(t, back[1].ForwardParams)
 	require.Equal(t, ourRTCP, back[1].ReverseParams.MediaControlChannel)
+}
+
+// Our capability set announces H.245 user input (basicString and dtmf), each in its own
+// simultaneous set, as receiveAndTransmitUserInputCapability: Poly sends H.323 DTMF only to a
+// terminal that announces it. The entries are encoded as other stacks do ("85 01 10" and
+// "85 01 40" after the entry number), and audio and video still decode after them.
+func TestTCSAnnouncesUserInput(t *testing.T) {
+	in := &TerminalCapabilitySet{SeqNum: 2, Audio: []Audio{{G722_64k, 20}}, TelephoneEventPT: 101, UserInput: true,
+		Video: []H264{{Profiles: 64, Level: 71}}}
+	b := EncodeTCS(in)
+	require.True(t, bytes.Contains(b, []byte{0x85, 0x01, 0x10}), "basicString: % x", b)
+	require.True(t, bytes.Contains(b, []byte{0x85, 0x01, 0x40}), "dtmf: % x", b)
+	m := one(t, b)
+	require.Equal(t, ReqTCS, m.Type)
+	require.True(t, m.TCS.UserInput)
+	require.Equal(t, in.Audio, m.TCS.Audio)
+	require.Len(t, m.TCS.Video, 1)
+	require.False(t, m.TCS.Partial)
+
+	m = one(t, EncodeTCS(&TerminalCapabilitySet{SeqNum: 3, Audio: []Audio{{G722_64k, 20}}}))
+	require.False(t, m.TCS.UserInput)
 }

@@ -1759,6 +1759,8 @@ func TestService_InboundTelURI(t *testing.T) {
 		wantReq  string
 		wantFrom string
 		wantTo   string
+		// defaultNumber is config default_called_number: a call to the bare host gets it.
+		defaultNumber string
 	}{
 		{
 			name:     "tel To with sip Request-URI",
@@ -1777,6 +1779,16 @@ func TestService_InboundTelURI(t *testing.T) {
 			wantReq:  "+15105550100",
 			wantFrom: "+15105550111",
 			wantTo:   "+15105550100",
+		},
+		{
+			name:          "bare host routed to the default number",
+			reqURI:        "sip:sip.example.net",
+			fromURI:       "sip:+15105550111@edge.carrier.example",
+			toURI:         "sip:sip.example.net",
+			wantReq:       "",
+			wantFrom:      "+15105550111",
+			wantTo:        "1000",
+			defaultNumber: "1000",
 		},
 	}
 
@@ -1810,6 +1822,8 @@ func TestService_InboundTelURI(t *testing.T) {
 				SIPPort:       sipPort,
 				SIPPortListen: sipPort,
 				RTPPort:       rtcconfig.PortRange{Start: testPortRTPMin, End: testPortRTPMax},
+
+				DefaultCalledNumber: tc.defaultNumber,
 			}
 			manager, err := NewCallManager("", conf, log, mon, newTestNonces(t), func(projectID string, _ *rpc.SIPCallObservability, _ *livekit.SIPCallInfo) StateHandler {
 				return NewRPCStateHandler(nil)
@@ -1868,10 +1882,12 @@ func TestService_InboundTelURI(t *testing.T) {
 			require.Equal(t, tc.wantFrom, call.From.User)
 			require.Equal(t, tc.wantTo, call.To.User)
 
-			matched, err := lksip.MatchTrunk([]*livekit.SIPInboundTrunkInfo{trunk}, call)
-			require.NoError(t, err)
-			require.NotNil(t, matched)
-			require.Equal(t, trunk.SipTrunkId, matched.SipTrunkId)
+			if tc.defaultNumber == "" {
+				matched, err := lksip.MatchTrunk([]*livekit.SIPInboundTrunkInfo{trunk}, call)
+				require.NoError(t, err)
+				require.NotNil(t, matched)
+				require.Equal(t, trunk.SipTrunkId, matched.SipTrunkId)
+			}
 
 			require.Equal(t, toURI.Scheme, res.To().Address.Scheme)
 			require.Equal(t, toURI.Raw(), res.To().Address.Raw())

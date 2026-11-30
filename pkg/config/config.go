@@ -138,6 +138,11 @@ type Config struct {
 	// Setting it to true makes SIP server silently drop INVITE requests if it gets a negative Auth or Dispatch response.
 	// Doing so hides our SIP endpoint from (a low effort) port scanners.
 	HideInboundPort bool `yaml:"hide_inbound_port"`
+	// DefaultCalledNumber routes an inbound call that dials no number (only our host, e.g.
+	// "sip:ap1sip-dev.daakia.co.in", or an H.323 call to the domain) as a call to this number, so
+	// the dispatch rules for that number apply, e.g. a shared dial-in number that asks for the
+	// meeting ID. Empty: such calls keep an empty number.
+	DefaultCalledNumber string `yaml:"default_called_number"`
 	// DisableRejectedInviteCache turns off the per-server cache that replays
 	// a final INVITE rejection (keyed by Call-ID + From-tag) for retries
 	// reusing the same identifiers.

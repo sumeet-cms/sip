@@ -300,6 +300,11 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 		// "52798953@crc.daakia.ai" dials extension 52798953.
 		dest, ours = cm.registrar.AliasUser(dest)
 	}
+	if d := cm.conf.DefaultCalledNumber; d != "" && h323DialsOnlyHost(dest, cm.registrar) {
+		// Only our host was dialed: route it as a call to the default number.
+		log.Infow("H.323 call without a number, routed to the default number", "number", d)
+		dest, ours = d, false
+	}
 	if dest == "" {
 		log.Infow("H.323 call without a destination, rejected")
 		c.Reject(h225.RCBadFormatAddress, q931.CauseUnallocatedNumber)
@@ -360,6 +365,25 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	if err := h.run(ctx); err != nil {
 		log.Infow("H.323 call failed", "error", err.Error())
 	}
+}
+
+// h323DialsOnlyHost reports whether an H.323 destination names no number: empty, our domain
+// alone, or "@" and our domain.
+func h323DialsOnlyHost(dest string, reg *registrar.Registrar) bool {
+	if dest == "" {
+		return true
+	}
+	if reg == nil {
+		return false
+	}
+	host := strings.TrimPrefix(dest, "@")
+	if i := strings.IndexByte(host, ':'); i > 0 {
+		switch strings.ToLower(host[:i]) {
+		case "h323", "sip", "sips":
+			host = strings.TrimPrefix(host[i+1:], "@")
+		}
+	}
+	return !strings.Contains(host, "@") && reg.IsOurDomain(host)
 }
 
 // unregisteredH323Caller names a caller that is not registered with the gatekeeper from its
@@ -720,6 +744,7 @@ func (h *h323Call) pinPrompt(ctx context.Context, trunkID string) (CallDispatch,
 				}
 				continue
 			}
+			h.log.Infow("checking PIN for H.323 call", "pin", pin)
 			disp := cm.handler.DispatchCall(ctx, &CallInfo{TrunkID: trunkID, Call: h.info, Pin: pin, NoPin: pin == ""})
 			if disp.Result != DispatchAccept || disp.Room.RoomName == "" {
 				h.log.Infow("wrong PIN for H.323 call")

@@ -30,10 +30,12 @@ import (
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
 
+	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/h323/call"
 	"github.com/livekit/sip/pkg/h323/h225"
 	"github.com/livekit/sip/pkg/h323/h245"
 	"github.com/livekit/sip/pkg/h323/q931"
+	"github.com/livekit/sip/pkg/registrar"
 )
 
 // fakeDirectory is a gatekeeper where ep1 (extension 1001) is registered, when registered.
@@ -367,4 +369,94 @@ func TestUnregisteredH323CallerName(t *testing.T) {
 	require.Equal(t, "poly-room", unregisteredH323Caller(&call.Setup{Calling: []h225.AliasAddress{h225.H323ID("poly-room@10.0.0.5")}}).Extension)
 	require.Equal(t, "Board_Room", unregisteredH323Caller(&call.Setup{DisplayName: "Board Room!"}).Extension)
 	require.Equal(t, "h323", unregisteredH323Caller(&call.Setup{}).Extension)
+}
+
+// A call to the shared address gets the PIN prompt; a Poly-style caller (H.245 on its own
+// connection) enters the PIN as H.245 user input, and the call is dispatched with it.
+func TestH323PinPromptUserInput(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		pins []string
+	)
+	tt := newH323Test(t, true, func(tt *h323Test) {
+		tt.h.manager.handler.(*TestHandler).DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
+			mu.Lock()
+			pins = append(pins, info.Pin)
+			mu.Unlock()
+			if info.Pin != "1234" {
+				return CallDispatch{Result: DispatchRequestPin, DispatchRuleID: "SDR_shared"}
+			}
+			return CallDispatch{Result: DispatchAccept, Room: RoomConfig{RoomName: "meeting", Participant: ParticipantConfig{Identity: "h323_1001"}}}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	require.NoError(t, err)
+	defer udp.Close()
+	mediaIP := tt.h.manager.sconf.MediaIP
+	caller := tt.dial(t, netip.AddrPortFrom(mediaIP, uint16(udp.LocalAddr().(*net.UDPAddr).Port)), true)
+	_, err = caller.Wait(ctx)
+	require.NoError(t, err, "answered for the PIN prompt")
+
+	for _, d := range []string{"1", "2", "3", "4", "#"} {
+		caller.SendDigit(d)
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(pins) == 2 && pins[1] == "1234"
+	}, 5*time.Second, 20*time.Millisecond, "dispatched again with the PIN")
+	select {
+	case <-caller.Done():
+		t.Fatal("the call ended instead of joining the room")
+	case <-time.After(300 * time.Millisecond):
+	}
+	caller.Hangup()
+}
+
+func TestH323DialsOnlyHost(t *testing.T) {
+	rc := config.RegistrarConfig{Enabled: true, Domain: "ap1sip-dev.daakia.co.in"}
+	require.NoError(t, rc.ApplyDefaultsForTest())
+	reg, err := registrar.New(rc, "NE_test", "secret-secret-secret-secret-secret", registrar.NewMemStore(), logger.GetLogger())
+	require.NoError(t, err)
+	for dest, want := range map[string]bool{
+		"":                                  true,
+		"ap1sip-dev.daakia.co.in":           true,
+		"@ap1sip-dev.daakia.co.in":          true,
+		"h323:ap1sip-dev.daakia.co.in":      true,
+		"1000":                              false,
+		"6668967962":                        false,
+		"other.example.com":                 false,
+		"1000@ap1sip-dev.daakia.co.in":      false,
+		"h323:1000@ap1sip-dev.daakia.co.in": false,
+	} {
+		require.Equal(t, want, h323DialsOnlyHost(dest, reg), dest)
+	}
+	require.True(t, h323DialsOnlyHost("", nil))
+	require.False(t, h323DialsOnlyHost("ap1sip-dev.daakia.co.in", nil))
+}
+
+// An H.323 call that dials only our host is dispatched as a call to default_called_number.
+func TestH323DefaultCalledNumber(t *testing.T) {
+	tt := newH323Test(t, false, allowUnregistered(call.PortRange{}), func(tt *h323Test) {
+		tt.h.manager.conf.DefaultCalledNumber = "1000"
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := call.Dial(ctx, call.DialParams{
+		Addr:      tt.l.Addr().String(),
+		Calling:   []h225.AliasAddress{h225.DialedDigits("1001")},
+		LocalRTP:  netip.MustParseAddrPort("127.0.0.1:40000"),
+		LocalRTCP: netip.MustParseAddrPort("127.0.0.1:40001"),
+		Codecs:    []h245.Audio{{Codec: h245.G711Ulaw64k, Frames: 20}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(c.Hangup)
+	require.Eventually(t, func() bool {
+		tt.mu.Lock()
+		defer tt.mu.Unlock()
+		return len(tt.dispatch) == 1 && tt.dispatch[0].To.User == "1000"
+	}, 5*time.Second, 20*time.Millisecond, "dispatched to the default number")
 }

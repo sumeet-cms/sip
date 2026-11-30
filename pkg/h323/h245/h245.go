@@ -709,6 +709,10 @@ type TerminalCapabilitySet struct {
 	Audio []Audio
 	// TelephoneEventPT announces RFC 2833 telephone events with this payload type (0: none).
 	TelephoneEventPT int
+	// UserInput announces that we take DTMF as H.245 UserInputIndication: basicString
+	// (alphanumeric) and dtmf (signal). Endpoints such as Poly send H.323 DTMF only this way, and
+	// only to a terminal that announces it.
+	UserInput bool
 	// Video are the receive H.264 capabilities (ours, or the remote's).
 	Video []H264
 	// Packetizations are the payload formats the remote receives (its h2250Capability).
@@ -783,6 +787,11 @@ func decodeTCS(r *per.Reader) *TerminalCapabilitySet {
 		switch {
 		case ext:
 			r.OpenType()
+			// receiveUserInputCapability or receiveAndTransmitUserInputCapability: the remote
+			// takes DTMF as H.245 user input.
+			if idx == 12+3 || idx == 12+5 {
+				m.UserInput = true
+			}
 		case idx == 0:
 			skipNonStandard(r)
 		case idx == 4 || idx == 6: // receive, receiveAndTransmit audio
@@ -863,6 +872,9 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 	if m.TelephoneEventPT != 0 {
 		n++
 	}
+	if m.UserInput {
+		n += len(userInputCapabilities)
+	}
 	w.Bit(false)
 	w.Bit(true) // multiplexCapability
 	w.Bit(n > 0)
@@ -896,6 +908,18 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 			w.OctetString([]byte("0-16"), 0, per.Unbounded) // GeneralString
 		}))
 	}
+	var userInput []int
+	if m.UserInput {
+		for _, alt := range userInputCapabilities {
+			entry++
+			userInput = append(userInput, entry)
+			w.Bit(true)
+			w.Constrained(int64(entry), 1, 65535)
+			w.ChoiceExt(5, per.Encode(func(w *per.Writer) { // receiveAndTransmitUserInputCapability
+				w.Choice(alt, 6, true) // UserInputCapability: a NULL alternative
+			}))
+		}
+	}
 	for _, v := range m.Video {
 		entry++
 		video = append(video, entry)
@@ -913,6 +937,9 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 	}
 	if te != 0 {
 		sets = append(sets, []int{te})
+	}
+	for _, e := range userInput {
+		sets = append(sets, []int{e}) // each kind of user input, together with the rest
 	}
 	w.ConstrainedLength(1, 1, 256)
 	w.Bit(true)
@@ -934,6 +961,10 @@ func init() {
 }
 
 const signalAlphabet = "0123456789#*ABCD!"
+
+// userInputCapabilities are the UserInputCapability alternatives we announce: basicString
+// (UserInputIndication alphanumeric) and dtmf (signal). decodeUserInput reads both.
+var userInputCapabilities = []int{1, 4}
 
 func decodeUserInput(r *per.Reader) string {
 	idx, ext := r.Choice(2, true)
