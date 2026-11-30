@@ -38,6 +38,23 @@ const defaultSpeakerDwell = 2 * time.Second
 // turns do not restart it each time.
 const compositeLinger = 30 * time.Second
 
+// compositeReadyMax is how long a composed picture that was just started may take to show the
+// room's cameras before it is shown anyway. Until then the endpoint keeps its current picture.
+const compositeReadyMax = 2 * time.Second
+
+// compositeRetryBackoff is how long to wait before starting a composed picture again after the
+// n-th failure in a row.
+func compositeRetryBackoff(n int) time.Duration {
+	switch {
+	case n <= 1:
+		return time.Second
+	case n == 2:
+		return 2 * time.Second
+	default:
+		return 5 * time.Second
+	}
+}
+
 // Forwarder sources of composed pictures, next to room track SIDs (which never start with NUL).
 const (
 	// compositeSourceID is the room without this call's own video: only the share while
@@ -48,6 +65,14 @@ const (
 
 // soloSourceID is the forwarder source of one room camera, transcoded.
 func soloSourceID(sid string) string { return soloSourcePrefix + sid }
+
+// targetOfSource is the selector target a forwarder source shows: the inverse of sourceForLocked.
+func targetOfSource(src string) string {
+	if sid, ok := strings.CutPrefix(src, soloSourcePrefix); ok {
+		return sid
+	}
+	return src
+}
 
 func isComposedSource(id string) bool { return strings.HasPrefix(id, "\x00") }
 
@@ -71,8 +96,9 @@ type remoteVideoPub interface {
 }
 
 // compositeStarter subscribes to a composed picture of the room. A view that is not solo leaves
-// out this call's own video. Packets go to onPacket until stop is called.
-type compositeStarter func(view videomix.View, onPacket func(*rtp.Packet)) (requestKeyframe func(), stop func(), err error)
+// out this call's own video. Packets go to onPacket until stop is called. ready, if not nil,
+// reports whether the picture shows the room's cameras yet (a new one starts black).
+type compositeStarter func(view videomix.View, onPacket func(*rtp.Packet)) (requestKeyframe func(), ready func() bool, stop func(), err error)
 
 // composedSub is a running subscription to a composed picture.
 type composedSub struct {
@@ -115,6 +141,7 @@ type roomVideoOut struct {
 	switched time.Time                  // last time target changed
 	timer    *time.Timer
 	closed   bool
+	done     chan struct{} // closed by close
 	// post holds calls into the forwarder and the SDK, queued under mu and run by unlock.
 	// They call back into roomVideoOut, so they must not run while mu is held.
 	post []func()
@@ -129,6 +156,12 @@ type roomVideoOut struct {
 	startComposite compositeStarter
 	compMu         sync.Mutex
 	comps          map[string]*composedSub
+	// A composed picture that failed to start is tried again after a back-off: compFails failures
+	// in a row, no new attempt before compRetryAt, and retryTimer re-runs the selection then.
+	compFails   int
+	compRetryAt time.Time
+	retryTimer  *time.Timer
+	readyMax    time.Duration
 }
 
 // unlock releases mu, then runs the calls queued while it was held.
@@ -161,8 +194,11 @@ func newRoomVideoOut(log logger.Logger, out videoRTPWriter, quality livekit.Vide
 		people:         make(map[string]bool),
 		comps:          make(map[string]*composedSub),
 		startComposite: composite,
+		readyMax:       compositeReadyMax,
+		done:           make(chan struct{}),
 	}
 	v.fw = newVideoForwarder(out, v.requestKeyframe, v.onSwitched)
+	v.fw.log = v.log
 	return v
 }
 
@@ -231,10 +267,47 @@ func (v *roomVideoOut) participantJoined(identity string, counts bool) {
 		return
 	}
 	v.people[identity] = true
+	v.log.Infow("participant counted for the layout", "participant", identity, "people", len(v.people)+1)
 	if v.gridWhenGroup && len(v.people) == 2 {
 		v.log.Infow("3 or more people in the room: sending the grid", "participant", identity)
 	}
 	v.selectLocked()
+}
+
+// reconcilePeople corrects the people count from the room's participant list, for joins or leaves
+// whose events were missed. present holds the identities of remote participants that count.
+// It returns how many entries it corrected.
+func (v *roomVideoOut) reconcilePeople(present map[string]bool) int {
+	v.mu.Lock()
+	if v.closed {
+		v.unlock()
+		return 0
+	}
+	var added, gone []string
+	for id := range present {
+		if !v.people[id] {
+			added = append(added, id)
+		}
+	}
+	for id := range v.people {
+		if !present[id] {
+			gone = append(gone, id)
+		}
+	}
+	v.unlock()
+	if len(added)+len(gone) == 0 {
+		return 0
+	}
+	// Also seen when an event is still on its way (the SDK delivers them on goroutines); then the
+	// event finds the count already right.
+	v.log.Infow("correcting the layout count from the room", "joined", added, "left", gone)
+	for _, id := range added {
+		v.participantJoined(id, true)
+	}
+	for _, id := range gone {
+		v.removeParticipant(id)
+	}
+	return len(added) + len(gone)
 }
 
 // removeParticipant forgets every track of a participant that left.
@@ -243,6 +316,7 @@ func (v *roomVideoOut) removeParticipant(identity string) {
 	defer v.unlock()
 	if v.people[identity] {
 		delete(v.people, identity)
+		v.log.Infow("participant left the layout", "participant", identity, "people", len(v.people)+1)
 		if v.gridWhenGroup && len(v.people) == 1 {
 			v.log.Infow("1:1 call: forwarding video", "left", identity)
 		}
@@ -395,26 +469,24 @@ func (v *roomVideoOut) cameraOfLocked(identity string) string {
 // switchLocked subscribes to what shows target and points the forwarder at it.
 // REQUIRES: v.mu held.
 func (v *roomVideoOut) switchLocked(target string, now time.Time) {
+	src := v.sourceForLocked(target)
+	if isComposedSource(src) {
+		if wait := v.compRetryAt.Sub(now); wait > 0 {
+			// The last start failed: keep the current picture until the back-off is over.
+			v.retryLaterLocked(wait)
+			return
+		}
+	}
+	v.log.Debugw("selecting SIP video", "target", target, "previous", v.target,
+		"people", len(v.people)+1, "grid", v.gridWhenGroup && v.groupLocked(), "sharing", v.sharingLocked())
 	v.target = target
 	v.switched = now
-	src := v.sourceForLocked(target)
 	if isComposedSource(src) {
 		identity := ""
 		if t := v.tracks[target]; t != nil {
 			identity = t.identity
 		}
-		v.later(func() {
-			if err := v.ensureComposite(src); err != nil {
-				v.log.Warnw("cannot send transcoded room video to SIP", err, "source", composedView(src).String())
-				return
-			}
-			if identity != "" {
-				v.log.Infow("switching SIP video", "trackID", target, "participant", identity, "transcoded", true)
-			} else {
-				v.log.Infow("switching SIP video to the composed picture")
-			}
-			v.fw.SetSource(src)
-		})
+		v.later(func() { v.showComposite(target, src, identity) })
 		return
 	}
 	t := v.tracks[target]
@@ -427,7 +499,8 @@ func (v *roomVideoOut) switchLocked(target string, now time.Time) {
 	v.later(func() {
 		if subscribe {
 			if err := pub.SetSubscribed(true); err != nil {
-				v.log.Warnw("cannot subscribe to room video", err, "trackID", target)
+				v.log.Warnw("cannot subscribe to room video, retrying", err, "trackID", target)
+				v.subscribeFailed(target)
 				return
 			}
 		}
@@ -439,8 +512,121 @@ func (v *roomVideoOut) switchLocked(target string, now time.Time) {
 	})
 }
 
+// showComposite starts the composed picture src if needed and points the forwarder at it, unless
+// the selection moved on meanwhile. A failed start is retried after a back-off. A picture that was
+// just started is shown once it has the room's cameras (at most readyMax later), so the endpoint
+// keeps its current picture instead of a black grid.
+func (v *roomVideoOut) showComposite(target, src, identity string) {
+	ready, err := v.ensureComposite(src)
+	if err != nil {
+		v.compositeFailed(target, src, err)
+		return
+	}
+	v.mu.Lock()
+	v.compFails = 0
+	v.compRetryAt = time.Time{}
+	v.mu.Unlock()
+	if cur, _ := v.fw.Current(); ready != nil && cur != "" {
+		go func() {
+			v.waitReady(ready)
+			v.pointAt(target, src, identity)
+		}()
+		return
+	}
+	v.pointAt(target, src, identity)
+}
+
+// waitReady waits until ready reports true, readyMax passes, or the selector closes.
+func (v *roomVideoOut) waitReady(ready func() bool) {
+	deadline := time.Now().Add(v.readyMax)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for !ready() {
+		if time.Now().After(deadline) {
+			v.log.Debugw("composed picture not ready in time, showing it anyway", "waited", v.readyMax)
+			return
+		}
+		select {
+		case <-v.done:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// pointAt switches the forwarder to src if target is still what the endpoint should see.
+func (v *roomVideoOut) pointAt(target, src, identity string) {
+	v.mu.Lock()
+	if v.closed || v.target != target {
+		// The selection moved on while the picture started: stop it later unless it is needed.
+		if !v.closed && v.sourceForLocked(v.target) != src {
+			v.lingerLocked(src)
+		}
+		v.unlock()
+		return
+	}
+	v.unlock()
+	if identity != "" {
+		v.log.Infow("switching SIP video", "trackID", target, "participant", identity, "transcoded", true)
+	} else {
+		v.log.Infow("switching SIP video to the composed picture")
+	}
+	v.fw.SetSource(src)
+}
+
+// compositeFailed records a failed start of src and schedules another selection after a back-off.
+// The target goes back to what the forwarder shows, so that selection tries again.
+func (v *roomVideoOut) compositeFailed(target, src string, err error) {
+	v.mu.Lock()
+	defer v.unlock()
+	v.compFails++
+	wait := compositeRetryBackoff(v.compFails)
+	v.compRetryAt = v.now().Add(wait)
+	v.log.Warnw("cannot send transcoded room video to SIP, retrying", err,
+		"source", composedView(src).String(), "attempt", v.compFails, "retryIn", wait)
+	if v.closed {
+		return
+	}
+	if v.target == target {
+		cur, _ := v.fw.Current()
+		v.target = targetOfSource(cur)
+	}
+	v.retryLaterLocked(wait)
+}
+
+// subscribeFailed undoes the selection of a camera that could not be subscribed, so the
+// selection runs again after a back-off instead of leaving the endpoint on the old picture.
+func (v *roomVideoOut) subscribeFailed(target string) {
+	v.mu.Lock()
+	defer v.unlock()
+	if t := v.tracks[target]; t != nil {
+		t.subscribed = false
+	}
+	if v.closed || v.target != target {
+		return
+	}
+	cur, _ := v.fw.Current()
+	v.target = targetOfSource(cur)
+	v.retryLaterLocked(time.Second)
+}
+
+// retryLaterLocked re-runs the selection after wait.
+// REQUIRES: v.mu held.
+func (v *roomVideoOut) retryLaterLocked(wait time.Duration) {
+	if v.retryTimer != nil || v.closed {
+		return
+	}
+	v.retryTimer = time.AfterFunc(wait, func() {
+		v.mu.Lock()
+		defer v.unlock()
+		v.retryTimer = nil
+		v.selectLocked()
+	})
+}
+
 // ensureComposite starts a composed picture if it is not running, and cancels a pending stop.
-func (v *roomVideoOut) ensureComposite(src string) error {
+// For a picture it just started, it returns how to tell when the picture shows the cameras.
+func (v *roomVideoOut) ensureComposite(src string) (func() bool, error) {
 	v.compMu.Lock()
 	defer v.compMu.Unlock()
 	v.mu.Lock()
@@ -451,23 +637,23 @@ func (v *roomVideoOut) ensureComposite(src string) error {
 	}
 	v.mu.Unlock()
 	if c != nil || closed {
-		return nil
+		return nil, nil
 	}
-	kf, stop, err := v.startComposite(composedView(src), func(p *rtp.Packet) {
+	kf, ready, stop, err := v.startComposite(composedView(src), func(p *rtp.Packet) {
 		_ = v.fw.WriteRTP(src, p)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	v.mu.Lock()
 	if v.closed {
 		v.mu.Unlock()
 		stop()
-		return nil
+		return nil, nil
 	}
 	v.comps[src] = &composedSub{kf: kf, stop: stop}
 	v.mu.Unlock()
-	return nil
+	return ready, nil
 }
 
 // lingerLocked stops a composed picture after the linger time, unless it is shown again.
@@ -565,11 +751,19 @@ func (v *roomVideoOut) close() {
 	v.compMu.Lock()
 	defer v.compMu.Unlock()
 	v.mu.Lock()
+	if !v.closed {
+		close(v.done)
+	}
 	v.closed = true
 	if v.timer != nil {
 		v.timer.Stop()
 		v.timer = nil
 	}
+	if v.retryTimer != nil {
+		v.retryTimer.Stop()
+		v.retryTimer = nil
+	}
+	v.fw.close()
 	comps := v.comps
 	v.comps = make(map[string]*composedSub)
 	v.unlock()

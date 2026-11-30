@@ -137,8 +137,9 @@ type hubTrack struct {
 	muted      bool
 	subscribed bool
 	lastKF     time.Time
-	pli        func() // asks the publisher for a keyframe; set while the track is fed
-	feedGen    int    // counts feeds, so a stale feed does not remove its successor's input
+	firstPkt   time.Time // when the current feed got its first packet; zero while not fed
+	pli        func()    // asks the publisher for a keyframe; set while the track is fed
+	feedGen    int       // counts feeds, so a stale feed does not remove its successor's input
 }
 
 // hubPerson is a room participant as the grid names it.
@@ -393,6 +394,41 @@ func (h *videoHub) trackGone(sid string) {
 	}
 }
 
+// hubDecodeSettle is how long after a track's first packet its picture is taken to be decoded:
+// the decoder starts at the keyframe the feed asks for.
+const hubDecodeSettle = 300 * time.Millisecond
+
+// ready reports whether view shows the room's video yet: the hub is in the room, and every
+// track the view shows (its solo camera, or for a grid the shares and the cameras on a tile)
+// has been fed for hubDecodeSettle.
+func (h *videoHub) ready(view videomix.View) bool {
+	shown := h.mixer.ShownParticipants()
+	now := time.Now()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.room == nil {
+		return false
+	}
+	for sid, t := range h.tracks {
+		if t.muted {
+			continue
+		}
+		switch {
+		case view.Solo != "":
+			if sid != view.Solo {
+				continue
+			}
+		case t.kind == videomix.InputScreen:
+		case !shown[t.owner] || t.owner == view.Exclude:
+			continue
+		}
+		if t.firstPkt.IsZero() || now.Sub(t.firstPkt) < hubDecodeSettle {
+			return false
+		}
+	}
+	return true
+}
+
 // addOutput subscribes a call to one of the hub's composed pictures. The hub decodes only the
 // tracks its views show: every track for a grid, one track for a solo view.
 func (h *videoHub) addOutput(spec videomix.OutputSpec, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, error) {
@@ -562,6 +598,7 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		current := t != nil && t.feedGen == gen
 		if current {
 			t.pli = nil
+			t.firstPkt = time.Time{}
 		}
 		h.mu.Unlock()
 		if current {
@@ -583,6 +620,13 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		}
 		if pkt.Unmarshal(buf[:n]) != nil || len(pkt.Payload) == 0 {
 			continue
+		}
+		if !haveSeq {
+			h.mu.Lock()
+			if t := h.tracks[sid]; t != nil && t.feedGen == gen {
+				t.firstPkt = time.Now()
+			}
+			h.mu.Unlock()
 		}
 		if haveSeq {
 			if d := pkt.SequenceNumber - lastSeq; d > 1 && d < 0x8000 {

@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+
+	"github.com/livekit/protocol/logger"
 )
 
 const (
@@ -27,6 +29,8 @@ const (
 	keyframeRetryInterval = time.Second
 	// minFrameTicks is the smallest RTP timestamp step inserted at a source switch (one frame at 30 fps).
 	minFrameTicks = h264ClockRate / 30
+	// switchStallWarn is how long a switch may wait for the new source's keyframe before it is logged.
+	switchStallWarn = 5 * time.Second
 )
 
 // videoRTPWriter is where forwarded video goes: the SIP leg (VideoPort implements it).
@@ -45,12 +49,23 @@ type videoForwarder struct {
 	requestKeyframe func(sourceID string)
 	onSwitched      func(prev, cur string)
 	now             func() time.Time
+	log             logger.Logger // optional
+	retryInterval   time.Duration
 
 	mu      sync.Mutex
+	closed  bool
 	current string // source being forwarded
 	pending string // source to switch to at its next keyframe
 	// pendingAsked is when a keyframe was last requested for the pending source.
 	pendingAsked time.Time
+	// pendingSince is when the pending switch was asked for; pendingPkts counts the packets
+	// that came from the pending source without completing the switch.
+	pendingSince time.Time
+	pendingPkts  uint64
+	stallWarned  bool
+	// watchdog asks for the pending source's keyframe again even when the source sends nothing:
+	// the retry in WriteRTP only runs on a packet of that source.
+	watchdog *time.Timer
 
 	started   bool
 	lastSeq   uint16
@@ -69,6 +84,58 @@ func newVideoForwarder(out videoRTPWriter, requestKeyframe func(sourceID string)
 		requestKeyframe: requestKeyframe,
 		onSwitched:      onSwitched,
 		now:             time.Now,
+		retryInterval:   keyframeRetryInterval,
+	}
+}
+
+// close stops the keyframe watchdog. The forwarder forwards nothing afterwards.
+func (f *videoForwarder) close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	f.current, f.pending = "", ""
+	if f.watchdog != nil {
+		f.watchdog.Stop()
+		f.watchdog = nil
+	}
+}
+
+// armWatchdogLocked makes sure a pending switch is retried while it waits.
+// REQUIRES: f.mu held.
+func (f *videoForwarder) armWatchdogLocked() {
+	if f.watchdog != nil || f.closed || f.pending == "" {
+		return
+	}
+	f.watchdog = time.AfterFunc(f.retryInterval, f.checkPending)
+}
+
+// checkPending runs while a switch waits for the new source's keyframe: it asks again when the
+// last request is old, and logs once when the switch takes long.
+func (f *videoForwarder) checkPending() {
+	f.mu.Lock()
+	f.watchdog = nil
+	id := f.pending
+	if id == "" || f.closed {
+		f.mu.Unlock()
+		return
+	}
+	now := f.now()
+	ask := now.Sub(f.pendingAsked) >= f.retryInterval
+	if ask {
+		f.pendingAsked = now
+	}
+	var warn []any
+	if !f.stallWarned && now.Sub(f.pendingSince) >= switchStallWarn {
+		f.stallWarned = true
+		warn = []any{"pending", id, "current", f.current, "waited", now.Sub(f.pendingSince).Round(time.Millisecond), "packetsFromPending", f.pendingPkts}
+	}
+	f.armWatchdogLocked()
+	f.mu.Unlock()
+	if warn != nil && f.log != nil {
+		f.log.Warnw("video switch still waiting for a keyframe", nil, warn...)
+	}
+	if ask {
+		f.ask(id)
 	}
 }
 
@@ -84,6 +151,10 @@ func (f *videoForwarder) Current() (current, pending string) {
 // Passing "" stops forwarding.
 func (f *videoForwarder) SetSource(id string) {
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
 	if id == "" {
 		prev := f.current
 		f.current, f.pending = "", ""
@@ -102,8 +173,13 @@ func (f *videoForwarder) SetSource(id string) {
 		f.mu.Unlock()
 		return
 	}
+	now := f.now()
 	f.pending = id
-	f.pendingAsked = f.now()
+	f.pendingAsked = now
+	f.pendingSince = now
+	f.pendingPkts = 0
+	f.stallWarned = false
+	f.armWatchdogLocked()
 	f.mu.Unlock()
 	f.ask(id)
 }
@@ -150,7 +226,8 @@ func (f *videoForwarder) WriteRTP(sourceID string, p *rtp.Packet) error {
 	switch sourceID {
 	case f.pending:
 		if !isKeyframeStart(p.Payload) {
-			if now.Sub(f.pendingAsked) >= keyframeRetryInterval {
+			f.pendingPkts++
+			if now.Sub(f.pendingAsked) >= f.retryInterval {
 				f.pendingAsked = now
 				retry = true
 			}
@@ -162,6 +239,10 @@ func (f *videoForwarder) WriteRTP(sourceID string, p *rtp.Packet) error {
 		}
 		prev = f.current
 		f.current, f.pending = sourceID, ""
+		if f.watchdog != nil {
+			f.watchdog.Stop()
+			f.watchdog = nil
+		}
 		f.rebase(p, now)
 		f.switches++
 		switched = true

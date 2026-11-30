@@ -370,6 +370,38 @@ func (r *Room) participantJoin(rp *lksdk.RemoteParticipant) {
 	}
 }
 
+// reconcileLayout gives vo the people in the room, in case a join or leave event was missed.
+func (r *Room) reconcileLayout(vo *roomVideoOut) {
+	room := r.room.Load()
+	if room == nil || !r.subscribe.Load() {
+		return // before the call is answered, joins are applied by Subscribe
+	}
+	present := make(map[string]bool)
+	for _, rp := range room.GetRemoteParticipants() {
+		if countsForLayout(rp.Kind()) {
+			present[rp.Identity()] = true
+		}
+	}
+	vo.reconcilePeople(present)
+}
+
+// layoutReconcileInterval is how often the people count of layout auto is checked against the room.
+const layoutReconcileInterval = 5 * time.Second
+
+// reconcileLayoutLoop runs reconcileLayout until vo closes.
+func (r *Room) reconcileLayoutLoop(vo *roomVideoOut) {
+	t := time.NewTicker(layoutReconcileInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-vo.done:
+			return
+		case <-t.C:
+			r.reconcileLayout(vo)
+		}
+	}
+}
+
 func (r *Room) participantLeft(rp *lksdk.RemoteParticipant) {
 	log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID())
 	log.Debugw("participant left")
@@ -654,6 +686,7 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 				}
 			}
 			vo.activeSpeakers(ids)
+			r.reconcileLayout(vo)
 		},
 		OnDisconnectedWithReason: func(reason lksdk.DisconnectionReason) {
 			// OnDisconnected fires first and owns the teardown. This only

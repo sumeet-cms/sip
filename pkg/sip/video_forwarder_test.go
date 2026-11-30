@@ -15,8 +15,10 @@
 package sip
 
 import (
+	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,9 +189,10 @@ type fakeVideoPub struct {
 	source livekit.TrackSource
 	muted  bool
 
-	mu         sync.Mutex
-	subscribed bool
-	quality    livekit.VideoQuality
+	mu            sync.Mutex
+	subscribed    bool
+	quality       livekit.VideoQuality
+	failSubscribe int // subscriptions that fail before one succeeds
 }
 
 func (p *fakeVideoPub) SID() string                 { return p.sid }
@@ -200,6 +203,10 @@ func (p *fakeVideoPub) IsMuted() bool               { return p.muted }
 func (p *fakeVideoPub) SetSubscribed(v bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if v && p.failSubscribe > 0 {
+		p.failSubscribe--
+		return errors.New("signal transport is not connected")
+	}
 	p.subscribed = v
 	return nil
 }
@@ -333,11 +340,13 @@ type fakeComposite struct {
 	mu       sync.Mutex
 	starts   int
 	stops    int
+	fails    int // starts that fail before one succeeds
+	ready    func() bool
 	running  map[videomix.View]bool
 	onPacket map[videomix.View]func(*rtp.Packet)
 }
 
-func (c *fakeComposite) start(view videomix.View, onPacket func(*rtp.Packet)) (func(), func(), error) {
+func (c *fakeComposite) start(view videomix.View, onPacket func(*rtp.Packet)) (func(), func() bool, func(), error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.running == nil {
@@ -345,9 +354,13 @@ func (c *fakeComposite) start(view videomix.View, onPacket func(*rtp.Packet)) (f
 		c.onPacket = make(map[videomix.View]func(*rtp.Packet))
 	}
 	c.starts++
+	if c.fails > 0 {
+		c.fails--
+		return nil, nil, nil, errors.New("composition failed")
+	}
 	c.running[view] = true
 	c.onPacket[view] = onPacket
-	return func() {}, func() {
+	return func() {}, c.ready, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.stops++
@@ -613,4 +626,161 @@ func TestRoomVideoOutSpeakerIgnoresGroups(t *testing.T) {
 	vo.participantJoined("bob", true)
 	assert.Empty(t, pending(vo))
 	assert.Equal(t, "TR_poly", current(vo))
+}
+
+// newAutoOut is a layout-auto selector in a 1:1 call with an endpoint whose H.264 camera is
+// being forwarded.
+func newAutoOut(t *testing.T, comp *fakeComposite) *roomVideoOut {
+	t.Helper()
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start)
+	vo.gridWhenGroup = true
+	t.Cleanup(vo.close)
+	vo.addTrack(camera("TR_poly"), "sip_poly")
+	vo.participantJoined("sip_poly", true)
+	require.NoError(t, vo.fw.WriteRTP("TR_poly", vpkt(1, 0, testKeyframe)))
+	require.Equal(t, "TR_poly", current(vo))
+	return vo
+}
+
+// A grid that fails to start is tried again: the call does not stay on the speaker.
+func TestRoomVideoOutAutoRetriesFailedGrid(t *testing.T) {
+	comp := &fakeComposite{fails: 1}
+	vo := newAutoOut(t, comp)
+
+	vo.participantJoined("alice", true)
+	starts, _ := comp.counts()
+	require.Equal(t, 1, starts, "the grid is started at once")
+	assert.Empty(t, pending(vo), "the failed grid is not switched to")
+	assert.Equal(t, "TR_poly", current(vo), "the speaker stays on screen meanwhile")
+
+	// After the back-off, the grid is started again and switched to.
+	require.Eventually(t, func() bool { return pending(vo) == compositeSourceID }, 3*time.Second, 10*time.Millisecond)
+	comp.keyframe(1)
+	assert.Equal(t, compositeSourceID, current(vo))
+
+	// Leaving goes back to the speaker.
+	vo.removeParticipant("alice")
+	assert.Equal(t, "TR_poly", pending(vo))
+}
+
+// A grid that was just started is switched to once it shows the cameras, so the endpoint keeps
+// the speaker instead of seeing a black grid; it is shown anyway after readyMax.
+func TestRoomVideoOutAutoWaitsForReadyGrid(t *testing.T) {
+	var ready atomic.Bool
+	comp := &fakeComposite{ready: ready.Load}
+	vo := newAutoOut(t, comp)
+
+	vo.participantJoined("alice", true)
+	require.True(t, comp.isRunning(videomix.View{}), "the grid starts at once")
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, pending(vo), "not switched while the grid is not ready")
+	assert.Equal(t, "TR_poly", current(vo))
+
+	ready.Store(true)
+	require.Eventually(t, func() bool { return pending(vo) == compositeSourceID }, time.Second, 10*time.Millisecond)
+
+	// Never ready: shown after readyMax.
+	comp2 := &fakeComposite{ready: func() bool { return false }}
+	vo2 := newAutoOut(t, comp2)
+	vo2.readyMax = 100 * time.Millisecond
+	vo2.participantJoined("alice", true)
+	require.Eventually(t, func() bool { return pending(vo2) == compositeSourceID }, time.Second, 10*time.Millisecond)
+}
+
+// The selection moves on while a new grid gets ready: it is not switched to.
+func TestRoomVideoOutAutoGridNotNeededAnymore(t *testing.T) {
+	var ready atomic.Bool
+	comp := &fakeComposite{ready: ready.Load}
+	vo := newAutoOut(t, comp)
+	vo.linger = 20 * time.Millisecond
+
+	vo.participantJoined("alice", true)
+	vo.removeParticipant("alice")
+	ready.Store(true)
+	time.Sleep(150 * time.Millisecond)
+	assert.Empty(t, pending(vo))
+	assert.Equal(t, "TR_poly", current(vo))
+	require.Eventually(t, func() bool { return !comp.isRunning(videomix.View{}) }, time.Second, 10*time.Millisecond,
+		"the unused grid stops after lingering")
+}
+
+// A switch whose source sends nothing still asks for its keyframe again, and stops asking once
+// switched.
+func TestVideoForwarderWatchdog(t *testing.T) {
+	kf := &keyframeLog{}
+	fw := newVideoForwarder(&fakeVideoOut{}, kf.request, nil)
+	fw.retryInterval = 20 * time.Millisecond
+	defer fw.close()
+
+	fw.SetSource("A")
+	require.Eventually(t, func() bool { return len(kf.list()) >= 3 }, time.Second, 5*time.Millisecond,
+		"asked again without any packet from the source")
+
+	require.NoError(t, fw.WriteRTP("A", vpkt(1, 0, testKeyframe)))
+	cur, _ := fw.Current()
+	require.Equal(t, "A", cur)
+	n := len(kf.list())
+	time.Sleep(100 * time.Millisecond)
+	assert.Len(t, kf.list(), n, "no more requests once switched")
+
+	// Closed: SetSource does nothing and nothing is asked.
+	fw.close()
+	fw.SetSource("B")
+	time.Sleep(60 * time.Millisecond)
+	assert.Len(t, kf.list(), n)
+}
+
+// Back to the speaker after a leave: a lost keyframe of the camera is asked for again.
+func TestRoomVideoOutAutoLeaveRetriesCameraKeyframe(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newAutoOut(t, comp)
+	vo.fw.retryInterval = 20 * time.Millisecond
+	var plis atomic.Int32
+	pli := func() { plis.Add(1) }
+	vo.trackSubscribed("TR_poly", pli)
+
+	vo.participantJoined("alice", true)
+	comp.keyframe(1)
+	require.Equal(t, compositeSourceID, current(vo))
+
+	// The camera was unsubscribed while the grid was shown; it is subscribed again.
+	vo.removeParticipant("alice")
+	require.Equal(t, "TR_poly", pending(vo))
+	plis.Store(0)
+	vo.trackSubscribed("TR_poly", pli)
+	require.Eventually(t, func() bool { return plis.Load() >= 3 }, time.Second, 5*time.Millisecond)
+	require.NoError(t, vo.fw.WriteRTP("TR_poly", vpkt(2, 3000, testKeyframe)))
+	assert.Equal(t, "TR_poly", current(vo))
+}
+
+// A camera that cannot be subscribed is tried again, instead of leaving the grid on screen.
+func TestRoomVideoOutAutoRetriesCameraSubscribe(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newAutoOut(t, comp)
+	vo.participantJoined("alice", true)
+	comp.keyframe(1)
+	require.Equal(t, compositeSourceID, current(vo))
+
+	poly := vo.tracks["TR_poly"].pub.(*fakeVideoPub)
+	poly.mu.Lock()
+	poly.failSubscribe = 1
+	poly.mu.Unlock()
+	vo.removeParticipant("alice")
+	assert.Empty(t, pending(vo), "the subscription failed")
+	require.Eventually(t, func() bool { return pending(vo) == "TR_poly" }, 3*time.Second, 10*time.Millisecond,
+		"subscribed again after the back-off")
+}
+
+// Missed join and leave events are corrected from the room's participant list.
+func TestRoomVideoOutReconcilePeople(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newAutoOut(t, comp)
+
+	assert.Zero(t, vo.reconcilePeople(map[string]bool{"sip_poly": true}))
+	assert.Equal(t, 2, vo.reconcilePeople(map[string]bool{"sip_poly": true, "alice": true, "bob": true}))
+	assert.Equal(t, compositeSourceID, pending(vo))
+	comp.keyframe(1)
+
+	assert.Equal(t, 2, vo.reconcilePeople(map[string]bool{"sip_poly": true}))
+	assert.Equal(t, "TR_poly", pending(vo))
 }

@@ -253,15 +253,15 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 	var composite compositeStarter
 	if videomix.Available() {
 		// Screen shares, VP8/VP9 cameras and rooms with no camera on are sent transcoded.
-		composite = func(view videomix.View, onPacket func(*rtp.Packet)) (func(), func(), error) {
+		composite = func(view videomix.View, onPacket func(*rtp.Packet)) (func(), func() bool, func(), error) {
 			if view.Solo == "" {
 				view.Exclude = pub.localIdentity()
 			}
-			out, release, err := subscribeComposite(log, v, pub, opts, view, onPacket)
+			out, ready, release, err := subscribeComposite(log, v, pub, opts, view, onPacket)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			return out.RequestKeyframe, release, nil
+			return out.RequestKeyframe, ready, release, nil
 		}
 	}
 	// With layout auto, the grid is sent while 3 or more people are in the room, and the other
@@ -279,7 +279,7 @@ func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *
 		return nil, videomix.ErrUnavailable
 	}
 	view := videomix.View{Exclude: pub.localIdentity()}
-	out, release, err := subscribeComposite(log, v, pub, opts, view, func(p *rtp.Packet) {
+	out, _, release, err := subscribeComposite(log, v, pub, opts, view, func(p *rtp.Packet) {
 		_ = v.WriteRTP(&p.Header, p.Payload)
 	})
 	if err != nil {
@@ -293,14 +293,15 @@ func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *
 }
 
 // subscribeComposite subscribes the call to a composed picture of its room's shared hub,
-// sized for the endpoint. release unsubscribes it.
-func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, func(), error) {
+// sized for the endpoint. ready reports whether the picture shows the room's video yet; release
+// unsubscribes it.
+func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, func() bool, func(), error) {
 	if !videomix.Available() {
-		return nil, nil, videomix.ErrUnavailable
+		return nil, nil, nil, videomix.ErrUnavailable
 	}
 	target, ok := pub.videoHubTarget()
 	if !ok {
-		return nil, nil, errRoomClosed
+		return nil, nil, nil, errRoomClosed
 	}
 	var mconf videomix.Config
 	maxKbps := defaultVideoBitrateKbps
@@ -310,16 +311,17 @@ func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts
 	}
 	hub, releaseHub, err := defaultVideoHubs.acquire(log, target, mconf)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	spec := compositeSpec(v.Config(), maxKbps)
 	out, err := hub.addOutput(spec, view, onPacket)
 	if err != nil {
 		releaseHub()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	log.Infow("sending composed room video to SIP", "spec", out.Spec().String(), "view", view.String())
-	return out, func() {
+	ready := func() bool { return hub.ready(view) }
+	return out, ready, func() {
 		out.Close()
 		releaseHub()
 	}, nil
@@ -335,6 +337,9 @@ func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, 
 	vo.gridWhenGroup = gridWhenGroup
 	if old := r.videoOut.Swap(vo); old != nil {
 		old.close()
+	}
+	if gridWhenGroup {
+		go r.reconcileLayoutLoop(vo)
 	}
 	// Participants already in the room; later ones arrive through participantJoin.
 	if room := r.room.Load(); room != nil {
