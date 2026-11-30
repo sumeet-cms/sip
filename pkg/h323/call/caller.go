@@ -77,6 +77,8 @@ type DialParams struct {
 	// address we give for it.
 	H245Bind      string
 	H245Advertise netip.Addr
+	// H245Ports are the ports our H.245 listener may use; any port when empty.
+	H245Ports PortRange
 	// SignalAddress is our call signalling address as the endpoint sees it; the connection's
 	// local address when invalid.
 	SignalAddress netip.AddrPort
@@ -187,7 +189,7 @@ func Dial(ctx context.Context, p DialParams) (*Caller, error) {
 		setup.FastStart = h245.Offer(p.Codecs, p.LocalRTP, p.LocalRTCP, 1)
 	}
 	if p.NoTunneling && p.H245Advertise.IsValid() {
-		ln, err := net.Listen("tcp", net.JoinHostPort(p.H245Bind, "0"))
+		ln, err := listenH245Range(p.H245Bind, p.H245Ports)
 		if err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("call: H.245 listener: %w", err)

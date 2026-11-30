@@ -267,6 +267,15 @@ type GatekeeperConfig struct {
 	// DisableCalls keeps H.323 to registration only: admission requests are refused and
 	// nothing listens on CallPort.
 	DisableCalls bool `yaml:"disable_calls"`
+	// AllowUnregisteredCalls accepts calls from H.323 endpoints that are not registered with the
+	// gatekeeper (dialing us directly, e.g. "<meeting id>@<our host>"). They go through the trunks
+	// and dispatch rules, like a SIP call; they cannot call registered extensions. Off by default:
+	// only registered endpoints may call.
+	AllowUnregisteredCalls bool `yaml:"allow_unregistered_calls"`
+	// H245Port is the TCP port range for separate H.245 connections, which endpoints that do not
+	// tunnel H.245 (Poly) open to us, e.g. "1721-1820". Open it in the firewall. Default: any
+	// port the system picks.
+	H245Port rtcconfig.PortRange `yaml:"h245_port"`
 }
 
 // RegistrarAuthConfig selects how registering devices are authenticated.

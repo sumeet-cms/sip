@@ -128,6 +128,7 @@ func newH323Test(t *testing.T, registered bool, setup ...func(tt *h323Test)) *h3
 	for _, fn := range setup {
 		fn(tt)
 	}
+	l = tt.l // a setup may replace the listener
 	go func() {
 		_ = tt.h.manager.ServeH323(l, tt.dir)
 	}()
@@ -297,4 +298,73 @@ func TestH323PolyStyleCall(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("session did not end")
 	}
+}
+
+// allowUnregistered accepts direct calls, and gives the listener a fixed H.245 port range so
+// the test sees that separate H.245 connections use it.
+func allowUnregistered(ports call.PortRange) func(tt *h323Test) {
+	return func(tt *h323Test) {
+		tt.h.manager.conf.Registrar.H323.AllowUnregisteredCalls = true
+		_ = tt.l.Close()
+		l, err := call.Listen("127.0.0.1:0", call.Config{DisplayName: "LiveKit", H245Bind: "127.0.0.1",
+			H245Advertise: netip.MustParseAddr("127.0.0.1"), H245Ports: ports}, logger.GetLogger())
+		if err != nil {
+			panic(err)
+		}
+		tt.l = l
+	}
+}
+
+// A direct call from an endpoint that is not registered (a Poly dialing "<meeting>@<host>" with
+// no gatekeeper) reaches the room through the dispatch rules when allowed.
+func TestH323UnregisteredCallerAllowed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	free := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	tt := newH323Test(t, false, allowUnregistered(call.PortRange{Start: free, End: free}))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	require.NoError(t, err)
+	defer udp.Close()
+	mediaIP := tt.h.manager.sconf.MediaIP
+	caller := tt.dial(t, netip.AddrPortFrom(mediaIP, uint16(udp.LocalAddr().(*net.UDPAddr).Port)), true)
+	_, err = caller.Wait(ctx)
+	require.NoError(t, err, "answered, with H.245 on the configured port")
+
+	tt.mu.Lock()
+	require.Len(t, tt.dispatch, 1)
+	d := tt.dispatch[0]
+	tt.mu.Unlock()
+	require.Equal(t, "1001", d.From.User, "named by its calling alias")
+	require.Equal(t, "my-test-room", d.To.User)
+	caller.Hangup()
+}
+
+// A trunk that asks for a password cannot be satisfied by an unregistered H.323 endpoint.
+func TestH323UnregisteredCallerPasswordTrunk(t *testing.T) {
+	tt := newH323Test(t, false, allowUnregistered(call.PortRange{}), func(tt *h323Test) {
+		tt.h.manager.handler.(*TestHandler).GetAuthCredentialsFunc = func(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
+			return AuthInfo{Result: AuthPassword}, nil
+		}
+	})
+	caller := tt.dial(t, netip.MustParseAddrPort("127.0.0.1:40000"))
+	select {
+	case <-caller.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("call not refused")
+	}
+	require.EqualValues(t, q931.CauseCallRejected, caller.Cause())
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	require.Empty(t, tt.dispatch, "never dispatched")
+}
+
+func TestUnregisteredH323CallerName(t *testing.T) {
+	require.Equal(t, "5551234", unregisteredH323Caller(&call.Setup{CallingNumber: "5551234"}).Extension)
+	require.Equal(t, "poly-room", unregisteredH323Caller(&call.Setup{Calling: []h225.AliasAddress{h225.H323ID("poly-room@10.0.0.5")}}).Extension)
+	require.Equal(t, "Board_Room", unregisteredH323Caller(&call.Setup{DisplayName: "Board Room!"}).Extension)
+	require.Equal(t, "h323", unregisteredH323Caller(&call.Setup{}).Extension)
 }

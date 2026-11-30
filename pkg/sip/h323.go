@@ -22,6 +22,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -242,22 +243,24 @@ func h323MediaCodecs(media MediaPort) *msdk.CodecSet {
 }
 
 type h323Call struct {
-	cm      *callManager
-	c       *call.Call
-	id      LocalTag
-	log     logger.Logger
-	mon     *stats.CallMonitor
-	state   *CallState
-	info    *rpc.SIPCall
-	media   MediaPort
-	lkRoom  RoomInterface
-	stats   Stats
-	endCall chan EndCall
-	dtmf    chan dtmf.Event
-	done    atomic.Bool
-	project string
-	pbx     *pbxCall // set for a call to a registered extension
-	video   callVideo
+	// registered is set when the caller is registered with our gatekeeper (else a direct call).
+	registered bool
+	cm         *callManager
+	c          *call.Call
+	id         LocalTag
+	log        logger.Logger
+	mon        *stats.CallMonitor
+	state      *CallState
+	info       *rpc.SIPCall
+	media      MediaPort
+	lkRoom     RoomInterface
+	stats      Stats
+	endCall    chan EndCall
+	dtmf       chan dtmf.Event
+	done       atomic.Bool
+	project    string
+	pbx        *pbxCall // set for a call to a registered extension
+	video      callVideo
 }
 
 // EndCall ends the call from the room (lk.sip.EndCall).
@@ -280,11 +283,16 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 		c.Reject(h225.RCGatewayResources, q931.CauseTemporaryFailure)
 		return
 	}
-	caller, ok := dir.CallerOf(ctx, s.Source.Addr(), s.CallIdentifier, s.EndpointID)
-	if !ok {
-		log.Infow("H.323 call from an endpoint that is not registered, rejected")
-		c.Reject(h225.RCSecurityDenied, q931.CauseCallRejected)
-		return
+	caller, registered := dir.CallerOf(ctx, s.Source.Addr(), s.CallIdentifier, s.EndpointID)
+	if !registered {
+		if !cm.conf.Registrar.H323.AllowUnregisteredCalls {
+			log.Infow("H.323 call from an endpoint that is not registered, rejected")
+			c.Reject(h225.RCSecurityDenied, q931.CauseCallRejected)
+			return
+		}
+		// A direct call (no gatekeeper): it may reach meetings through the dispatch rules.
+		caller = unregisteredH323Caller(s)
+		log.Infow("H.323 call from an endpoint that is not registered", "caller", caller.Extension)
 	}
 	dest := s.Destination()
 	ours := true
@@ -307,7 +315,7 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	// A call to a registered extension rings its devices through the caller's room, as from a
 	// SIP phone; anything else (a meeting) goes through the dispatch rules.
 	var pbx *pbxCall
-	if ours {
+	if ours && registered {
 		if all, err := cm.extensionBindings(ctx, dest); err != nil {
 			log.Warnw("cannot look up extension", err, "extension", dest)
 		} else if len(all) > 0 {
@@ -320,21 +328,22 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 			}, string(id))
 		}
 	}
-	log.Infow("processing H.323 call", "fastStart", len(s.FastStart), "h245Tunneling", s.Tunneling, "extensionCall", pbx != nil)
+	log.Infow("processing H.323 call", "fastStart", len(s.FastStart), "h245Tunneling", s.Tunneling, "extensionCall", pbx != nil, "registered", registered)
 
 	domain := ""
 	if cm.registrar != nil {
 		domain = cm.registrar.Domain()
 	}
 	h := &h323Call{
-		cm:      cm,
-		c:       c,
-		id:      id,
-		log:     log,
-		pbx:     pbx,
-		mon:     cm.mon.NewCall(stats.Inbound, domain, domain),
-		endCall: make(chan EndCall, 1),
-		dtmf:    make(chan dtmf.Event, 16),
+		cm:         cm,
+		c:          c,
+		id:         id,
+		log:        log,
+		pbx:        pbx,
+		registered: registered,
+		mon:        cm.mon.NewCall(stats.Inbound, domain, domain),
+		endCall:    make(chan EndCall, 1),
+		dtmf:       make(chan dtmf.Event, 16),
 		info: &rpc.SIPCall{
 			LkCallId:  string(id),
 			SipCallId: hex.EncodeToString(s.CallIdentifier[:]),
@@ -351,6 +360,40 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	if err := h.run(ctx); err != nil {
 		log.Infow("H.323 call failed", "error", err.Error())
 	}
+}
+
+// unregisteredH323Caller names a caller that is not registered with the gatekeeper from its
+// Setup: its number, else its first alias (without a domain), else its display name.
+func unregisteredH323Caller(s *call.Setup) H323Caller {
+	name := s.CallingNumber
+	for _, a := range s.Calling {
+		if name != "" {
+			break
+		}
+		name = a.Value
+	}
+	if user, _, ok := strings.Cut(name, "@"); ok {
+		name = user
+	}
+	if name == "" {
+		name = s.DisplayName
+	}
+	name = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.', r == '+':
+			return r
+		case r == ' ':
+			return '_'
+		}
+		return -1
+	}, name)
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	if name == "" {
+		name = "h323"
+	}
+	return H323Caller{Extension: name, DisplayName: s.DisplayName}
 }
 
 // reject refuses the call before it is connected, and ends it.
@@ -372,8 +415,13 @@ func (h *h323Call) dispatchByRules(ctx context.Context) (CallDispatch, string, b
 	switch auth.Result {
 	case AuthAccept:
 	case AuthPassword:
-		// The trunk asks for digest credentials, which H.323 has no way to give. The endpoint is
-		// authenticated by our gatekeeper instead.
+		// The trunk asks for digest credentials, which H.323 has no way to give. A registered
+		// endpoint is authenticated by our gatekeeper instead; an unregistered one by nothing.
+		if !h.registered {
+			h.log.Infow("trunk requires a password, which an unregistered H.323 endpoint cannot give: rejected")
+			h.reject(h225.RCSecurityDenied, q931.CauseCallRejected, stats.ClientError("auth-required"))
+			return CallDispatch{}, "", false, psrpc.NewErrorf(psrpc.PermissionDenied, "trunk requires a password")
+		}
 		h.log.Debugw("trunk requires a password; the H.323 endpoint is authenticated by its registration")
 	case AuthQuotaExceeded:
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ClientError("quota"))

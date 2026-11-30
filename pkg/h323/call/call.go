@@ -62,6 +62,9 @@ type Config struct {
 	// tunnel H.245); empty for all addresses. H245Advertise is the address we give callers.
 	H245Bind      string
 	H245Advertise netip.Addr
+	// H245Ports are the ports the H.245 listener may use, so a firewall can open just those;
+	// any port when empty.
+	H245Ports PortRange
 }
 
 // Setup is a call request.
@@ -437,7 +440,7 @@ func (c *Call) listenH245() (net.Listener, error) {
 	if !c.conf.H245Advertise.IsValid() {
 		return nil, errors.New("call: separate H.245 connections need an advertised address")
 	}
-	return net.Listen("tcp", net.JoinHostPort(c.conf.H245Bind, "0"))
+	return listenH245Range(c.conf.H245Bind, c.conf.H245Ports)
 }
 
 // acceptH245 takes the caller's H.245 connection, from its signalling address only, then runs

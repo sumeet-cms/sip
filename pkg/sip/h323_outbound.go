@@ -211,6 +211,7 @@ func (h *h323OutboundCall) Dial(ctx context.Context) error {
 		Video:          h.cm.h323LocalVideo(h.media),
 		H245Bind:       h.env.conf.H245Bind,
 		H245Advertise:  h.env.conf.H245Advertise,
+		H245Ports:      h.env.conf.H245Ports,
 		SignalAddress:  h.env.dir.CallSignalAddress(),
 		Vendor:         h.env.conf.Vendor,
 		Log:            h.log,

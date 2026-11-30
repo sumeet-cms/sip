@@ -182,6 +182,7 @@ func runService(ctx context.Context, c *cli.Command) error {
 				// Callers that do not tunnel H.245 (Poly) connect to us for it.
 				H245Bind:      conf.ListenIP,
 				H245Advertise: sipsrv.GetServiceConfig().SignalingIP,
+				H245Ports:     h323call.PortRange{Start: conf.Registrar.H323.H245Port.Start, End: conf.Registrar.H323.H245Port.End},
 			}, log.WithComponent("h323"))
 			if err != nil {
 				return fmt.Errorf("h323 call signalling: %w", err)
