@@ -452,6 +452,18 @@ func (cm *callManager) createSIPParticipantWith(ctx context.Context, req *rpc.In
 	if opts != nil {
 		sipConf.destination = opts.destination
 	}
+	if sipConf.destination == "" && req.Transport == livekit.SIPTransport_SIP_TRANSPORT_AUTO && !routesOutbound(sipConf) {
+		// A domain may publish its SIP servers only in SRV records (Webex): call them there,
+		// over a transport they list.
+		if tr, dest, ok := pickSRVTransport(ctx, uri); ok {
+			sipConf.transport = tr
+			sipConf.destination = dest
+			if tr != livekit.SIPTransport_SIP_TRANSPORT_UDP {
+				setUriTransport(uri, tr)
+			}
+			log = log.WithValues("srvDestination", dest, "srvTransport", tr.String())
+		}
+	}
 	log.Infow("Creating SIP participant")
 	call, err := cm.newCall(ctx, tid, cm.conf, log, LocalTag(req.SipCallId), roomConf, sipConf, state, req.ProjectId)
 	if err != nil {
