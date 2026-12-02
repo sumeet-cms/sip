@@ -470,7 +470,7 @@ func (p *pbxCall) dialH323(ctx context.Context, leg *pbxLeg) {
 			RoomName:    p.room,
 			Participant: ParticipantConfig{Identity: identity, Name: name, Attributes: attrs},
 		},
-		RingingTimeout:  p.cm.registrar.Config().RingingTimeout,
+		RingingTimeout:  p.legRingingTimeout(),
 		MaxCallDuration: p.maxCallDur,
 		ProjectID:       p.projectID,
 		OnRinging:       p.legRinging,

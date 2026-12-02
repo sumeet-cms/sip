@@ -74,6 +74,7 @@ type pbxCall struct {
 	wsURL      string
 	projectID  string
 	maxCallDur time.Duration
+	ringFor    time.Duration // the request's ringing timeout; 0 uses the registrar's
 
 	answered chan struct{} // closed when a callee leg answers
 	ringing  chan struct{} // closed when a callee device starts ringing
@@ -231,6 +232,15 @@ func (p *pbxCall) ring(ctx context.Context, hangCaller func()) {
 	p.log.Infow("ringing extension", "room", p.room, "devices", len(p.bindings))
 }
 
+// legRingingTimeout is how long each callee device rings: what a room's CreateSIPParticipant
+// asked for, else the registrar's setting.
+func (p *pbxCall) legRingingTimeout() time.Duration {
+	if p.ringFor > 0 {
+		return p.ringFor
+	}
+	return p.cm.registrar.Config().RingingTimeout
+}
+
 // newPBXRoomCall prepares a call from a room to an extension (CreateSIPParticipant to a
 // registered extension of our domain): its devices are dialed into the room, without a caller
 // leg.
@@ -244,6 +254,7 @@ func (cm *callManager) newPBXRoomCall(log logger.Logger, req *rpc.InternalCreate
 	p.wsURL = req.WsUrl
 	p.projectID = req.ProjectId
 	p.maxCallDur = req.MaxCallDuration.AsDuration()
+	p.ringFor = req.RingingTimeout.AsDuration()
 	p.callerUp = true
 	p.log = p.log.WithValues("room", p.room)
 	return p
@@ -303,7 +314,6 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 		return
 	}
 	b := leg.binding
-	conf := p.cm.registrar.Config()
 	domain := p.cm.registrar.Domain()
 	sipCallID := guid.New("SCL_")
 	identity, name, attrs := p.legParticipant(b, sipCallID)
@@ -327,7 +337,7 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 		ParticipantAttributes: attrs,
 		WsUrl:                 p.legWsURL(),
 		ProjectId:             p.projectID,
-		RingingTimeout:        durationpb.New(conf.RingingTimeout),
+		RingingTimeout:        durationpb.New(p.legRingingTimeout()),
 		WaitUntilAnswered:     true,
 	}
 	if p.maxCallDur > 0 {

@@ -15,15 +15,16 @@
 package sip
 
 import (
-	"github.com/livekit/protocol/rpc"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/sipgo/sip"
 
 	"github.com/livekit/sip/pkg/config"
@@ -180,4 +181,16 @@ func TestPBXRoomCallLegIdentities(t *testing.T) {
 	one := cm.newPBXRoomCall(logger.GetLogger(), req, registrar.Caller{Extension: "daakia"}, "1001", []*registrar.Binding{desk})
 	id, _, _ := one.legParticipant(desk, "SCL_3")
 	assert.Equal(t, "sipout_abc", id, "one device: the requested identity as is")
+}
+
+func TestPBXRoomCallRingingTimeout(t *testing.T) {
+	cm := newPBXTestManager(t)
+	desk := &registrar.Binding{Contact: "sip:1001@10.0.0.1"}
+	req := &rpc.InternalCreateSIPParticipantRequest{RoomName: "dk_room", ParticipantIdentity: "sipout_abc"}
+	p := cm.newPBXRoomCall(logger.GetLogger(), req, registrar.Caller{Extension: "daakia"}, "1001", []*registrar.Binding{desk})
+	assert.Equal(t, cm.registrar.Config().RingingTimeout, p.legRingingTimeout(), "none asked: the registrar's")
+
+	req.RingingTimeout = durationpb.New(60 * time.Second)
+	p = cm.newPBXRoomCall(logger.GetLogger(), req, registrar.Caller{Extension: "daakia"}, "1001", []*registrar.Binding{desk})
+	assert.Equal(t, 60*time.Second, p.legRingingTimeout(), "the room's request decides how long devices ring")
 }

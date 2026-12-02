@@ -1417,7 +1417,7 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 	}
 
 	cseq := requestCSeq(req)
-	tx, err := c.cli.sipCli.TransactionRequest(req)
+	tx, err := startTransaction(ctx, c.cli.sipCli, req)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1652,5 +1652,33 @@ func (c *sipOutbound) Close(ctx context.Context, headers map[string]string) {
 		c.sendCancel(ctx, headers)
 	} else {
 		c.drop()
+	}
+}
+
+// startTransaction sends req as a new client transaction, giving up when ctx ends. sipgo's
+// TransactionRequest takes no context and, over TCP or TLS, first connects with no deadline: to an
+// address that drops SYNs that can take minutes, long past the ringing timeout. The late
+// transaction, if one comes, is terminated in the background.
+func startTransaction(ctx context.Context, cli SIPClient, req *sip.Request) (sip.ClientTransaction, error) {
+	type result struct {
+		tx  sip.ClientTransaction
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		tx, err := cli.TransactionRequest(req)
+		done <- result{tx, err}
+	}()
+	select {
+	case r := <-done:
+		return r.tx, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.tx != nil {
+				r.tx.Terminate()
+			}
+		}()
+		// As sipResponse reports it: Canceled does not auto-retry.
+		return nil, psrpc.NewError(psrpc.Canceled, ErrSIPRequestTimeout)
 	}
 }
