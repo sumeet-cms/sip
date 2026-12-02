@@ -469,3 +469,29 @@ func TestVideoLoopback(t *testing.T) {
 		})
 	}
 }
+
+// Zoom's room connector answers our m=video with H.264 under its own payload type. Video still
+// starts: we send with its number and read both its number and ours.
+func TestVideoAnswerRenumberedPayloadType(t *testing.T) {
+	caller := newVideoTestPort(t, sdp.EncryptionNone)
+	callee := newVideoTestPort(t, sdp.EncryptionNone)
+
+	offer, err := caller.GenerateOffer()
+	require.NoError(t, err)
+	answer, err := callee.GenerateAnswer(offer)
+	require.NoError(t, err)
+
+	head, video, found := strings.Cut(string(answer), "m=video")
+	require.True(t, found)
+	video = strings.NewReplacer(" 96\r\n", " 99\r\n", ":96 ", ":99 ").Replace(video)
+	require.Contains(t, video, "a=rtpmap:99 H264/90000")
+	require.NoError(t, caller.ProcessAnswer([]byte(head+"m=video"+video)))
+
+	vp := caller.Video()
+	require.NotNil(t, vp)
+	conf := vp.Config()
+	require.NotNil(t, conf, "video negotiated")
+	assert.Equal(t, uint8(99), conf.PayloadType, "send with the answer's number")
+	assert.Equal(t, uint8(99), conf.receivePT())
+	assert.Equal(t, uint8(videoPTMode1), conf.AltReceivePayloadType, "and also read our offered number")
+}

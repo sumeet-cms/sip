@@ -171,6 +171,11 @@ type VideoConfig struct {
 	// ReceivePayloadType is the payload type the peer sends, when it differs from PayloadType
 	// (H.323 lets each direction choose its own); 0 when the same.
 	ReceivePayloadType uint8
+	// AltReceivePayloadType is a second payload type taken as the peer's video; 0 when none.
+	// It is set when a SIP answer renumbered H.264 (RFC 3264 only says SHOULD keep the offer's
+	// numbers): RFC 3264 has the peer send with our offered number, but answerers like Zoom's
+	// send with their own, so both are read.
+	AltReceivePayloadType uint8
 	// Params is what the peer declared for the payload type: its receive capabilities, which cap what we send.
 	Params   H264Params
 	Feedback VideoFeedback
@@ -549,7 +554,7 @@ func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, e
 	if err != nil {
 		return nil, err
 	}
-	// The answer must use one of our payload types (RFC 3264 §6.1).
+	// The answer should keep our payload types (RFC 3264 §6.1, a SHOULD); prefer those.
 	var formats []h264Format
 	for _, f := range v.formats {
 		if f.pt == videoPTMode1 || f.pt == videoPTMode0 {
@@ -557,8 +562,18 @@ func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, e
 		}
 	}
 	f, ok := selectH264(formats)
+	var altPT uint8
 	if !ok {
-		return nil, errNoCommonVideoCodec
+		// Some answerers (Zoom's room connector) renumber H.264. Send with their number, and read
+		// both theirs and the one we offered for the same packetization mode.
+		f, ok = selectH264(v.formats)
+		if !ok {
+			return nil, fmt.Errorf("%w (answer formats %v)", errNoCommonVideoCodec, m.MediaName.Formats)
+		}
+		altPT = videoPTMode1
+		if f.params.PacketizationMode == 0 {
+			altPT = videoPTMode0
+		}
 	}
 	var sconf *srtp.Config
 	if len(v.crypto) != 0 && enc != sdp.EncryptionNone {
@@ -589,5 +604,7 @@ func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, e
 		PeerBitrate:   v.bitrate,
 		PeerDirection: v.direction,
 		Crypto:        sconf,
+
+		AltReceivePayloadType: altPT,
 	}, nil
 }

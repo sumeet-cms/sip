@@ -257,7 +257,7 @@ func (v *videoPort) start(conf *VideoConfig) error {
 	v.rtcp.Start()
 
 	v.wg.Add(1)
-	go v.readLoop(rtpIn, decrypt, conf.receivePT(), newH264Passthrough(conf.Params.SPropParameterSets))
+	go v.readLoop(rtpIn, decrypt, conf.receivePT(), conf.AltReceivePayloadType, newH264Passthrough(conf.Params.SPropParameterSets))
 
 	v.log.Infow("video started",
 		"payloadType", conf.PayloadType,
@@ -289,7 +289,7 @@ func (o *VideoOptions) keyframeMinInterval() time.Duration {
 	return o.KeyframeMinInterval
 }
 
-func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt uint8, pass *h264Passthrough) {
+func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint8, pass *h264Passthrough) {
 	defer v.wg.Done()
 	var (
 		buf      = make([]byte, videoMaxPacket+1)
@@ -322,7 +322,7 @@ func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt uint8, pass
 			}
 			b = dbuf
 		}
-		if err := pkt.Unmarshal(b); err != nil || pkt.PayloadType != pt {
+		if err := pkt.Unmarshal(b); err != nil || (pkt.PayloadType != pt && (altPT == 0 || pkt.PayloadType != altPT)) {
 			continue
 		}
 		rtcpSess := v.rtcp
