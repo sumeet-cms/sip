@@ -202,9 +202,18 @@ func rectOf(t Tile) image.Rectangle {
 	return image.Rect(t.Rect.X, t.Rect.Y, t.Rect.X+t.Rect.W, t.Rect.Y+t.Rect.H)
 }
 
+// textMu serialises all text drawing. The font faces are cached and shared by every mixer, and an
+// opentype Face is not safe for concurrent use: it rasterises each glyph into one reused buffer.
+// Two calls composing at once (each with its own overlay goroutine) once drew labels together, one
+// overwrote the other's glyph mid-draw, and the index out of range took the whole service down.
+// Overlays are only redrawn when the layout changes, so the lock costs nothing that shows.
+var textMu sync.Mutex
+
 // renderOverlay draws the overlay of a planned grid picture, w×h. The result is premultiplied;
-// straightAlpha converts it for GStreamer.
+// straightAlpha converts it for GStreamer. Safe to call from several goroutines.
 func renderOverlay(tiles []Tile, w, h int) *image.RGBA {
+	textMu.Lock()
+	defer textMu.Unlock()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for _, t := range tiles {
 		r := rectOf(t).Intersect(img.Bounds())

@@ -18,6 +18,7 @@ import (
 	"image/png"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,4 +87,27 @@ func TestRenderOverlay(t *testing.T) {
 		defer f.Close()
 		require.NoError(t, png.Encode(f, img))
 	}
+}
+
+// Two calls compose at once, each redrawing its overlay on its own goroutine, and the font faces
+// are shared: drawing labels together corrupted a glyph buffer and crashed the service.
+func TestRenderOverlayConcurrently(t *testing.T) {
+	tiles := []Tile{
+		{Kind: TileVideo, Rect: Rect{0, 0, 640, 360}, Identity: "a", Name: "Animesh Kumar"},
+		{Kind: TileAvatar, Rect: Rect{640, 0, 640, 360}, Identity: "z", Name: "zoom"},
+		{Kind: TileScreen, Rect: Rect{0, 360, 640, 360}, Identity: "s", Name: "Sumeet Tiwari"},
+		{Kind: TileOverflow, Rect: Rect{640, 360, 640, 360}, Overflow: 3},
+	}
+	want := renderOverlay(tiles, 1280, 720).Pix
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				assert.Equal(t, want, renderOverlay(tiles, 1280, 720).Pix)
+			}
+		}()
+	}
+	wg.Wait()
 }
