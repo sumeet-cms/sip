@@ -241,6 +241,10 @@ type gstView struct {
 
 	planner *gridPlanner // nil for a solo view
 	overlay *gstOverlay  // nil for a solo view
+
+	// gen counts changes to the picture: a new frame from a shown input, a new overlay, a new
+	// layout. Encoders skip composed frames when it has not moved (see frameGate).
+	gen atomic.Uint64
 }
 
 // gstOverlay renders a grid view's overlay off the mixer lock: the latest plan wins.
@@ -250,13 +254,15 @@ type gstOverlay struct {
 	last string   // fingerprint of the last plan sent; guarded by gstMixer.mu
 	reqs chan []Tile
 	done chan struct{}
+	gen  *atomic.Uint64 // the view's change counter
 }
 
 // gstLink is one input's branch into one view: input tee ! queue ! compositor sink pad.
 type gstLink struct {
 	queue   *gst.Element
-	teePad  *gst.Pad // request pad on the input's tee
-	compPad *gst.Pad // request pad on the view's compositor
+	teePad  *gst.Pad    // request pad on the input's tee
+	compPad *gst.Pad    // request pad on the view's compositor
+	shown   atomic.Bool // placed by the layout: its frames change the picture
 }
 
 // gstInput is one room track, decoded once: appsrc ! rtpjitterbuffer ! depay ! [parse] ! decoder ! videoconvert ! tee,
@@ -438,6 +444,13 @@ func (m *gstMixer) linkLocked(in *gstInput, v *gstView) error {
 		return fmt.Errorf("cannot link input to compositor: %v", r)
 	}
 	m.guardTimestamps(in.id, queueSrc)
+	link := &gstLink{queue: queue, compPad: compPad}
+	queueSrc.AddProbe(gst.PadProbeTypeBuffer, func(_ *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
+		if link.shown.Load() {
+			v.gen.Add(1)
+		}
+		return gst.PadProbeOK
+	})
 	queue.SyncStateWithParent()
 	teePad := in.tee.GetRequestPad("src_%u")
 	if teePad == nil {
@@ -455,7 +468,8 @@ func (m *gstMixer) linkLocked(in *gstInput, v *gstView) error {
 		_ = m.pipeline.Remove(queue)
 		return fmt.Errorf("cannot link input tee: %v", r)
 	}
-	in.links[v] = &gstLink{queue: queue, teePad: teePad, compPad: compPad}
+	link.teePad = teePad
+	in.links[v] = link
 	return nil
 }
 
@@ -492,7 +506,7 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 	src.SetArg("leaky-type", "downstream")
 
 	names := append([]string{"rtpjitterbuffer", depay}, parse...)
-	names = append(names, dec, "videoconvert", "tee")
+	names = append(names, dec, "videoscale", "videoconvert", "tee")
 	els, err := newElements(names...)
 	if err != nil {
 		return nil, err
@@ -502,8 +516,16 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 	_ = jb.SetProperty("drop-on-latency", true)
 	tee := els[len(els)-1]
 	_ = tee.SetProperty("allow-not-linked", true)
+	// An input larger than the picture (a 2880-wide screen share) is scaled down once per
+	// decoded frame, keeping its aspect ratio, instead of by the compositor on every output frame.
+	// A smaller input passes through untouched.
+	maxSize, err := capsFilter(fmt.Sprintf("video/x-raw,width=[2,%d],height=[2,%d],pixel-aspect-ratio=1/1", m.conf.Width, m.conf.Height))
+	if err != nil {
+		return nil, err
+	}
+	scaled := slices.Insert(els, len(els)-2, maxSize) // ... videoscale ! caps ! videoconvert ! tee
 
-	chain := append([]*gst.Element{src.Element}, els...)
+	chain := append([]*gst.Element{src.Element}, scaled...)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -692,7 +714,7 @@ func (m *gstMixer) addOverlayLocked(v *gstView) error {
 		chain[i].SyncStateWithParent()
 	}
 	v.elems = append(v.elems, chain...)
-	ov := &gstOverlay{src: src, pad: pad, reqs: make(chan []Tile, 1), done: make(chan struct{})}
+	ov := &gstOverlay{src: src, pad: pad, reqs: make(chan []Tile, 1), done: make(chan struct{}), gen: &v.gen}
 	v.overlay = ov
 	go m.renderOverlays(ov)
 	return nil
@@ -709,6 +731,7 @@ func (m *gstMixer) renderOverlays(ov *gstOverlay) {
 			if r := ov.src.PushBuffer(gst.NewBufferFromBytes(pix)); r != gst.FlowOK {
 				m.log.Debugw("cannot push video grid overlay", "result", r)
 			}
+			ov.gen.Add(1)
 		}
 	}
 }
@@ -768,6 +791,7 @@ func (m *gstMixer) relayoutLocked() {
 			}
 			pad := link.compPad
 			r, ok := rects[id]
+			link.shown.Store(ok)
 			if !ok {
 				_ = pad.SetProperty("alpha", float64(0))
 				continue
@@ -779,6 +803,7 @@ func (m *gstMixer) relayoutLocked() {
 			_ = pad.SetProperty("zorder", uint(i+1))
 			_ = pad.SetProperty("alpha", float64(1))
 		}
+		v.gen.Add(1)
 	}
 	if retry > 0 && m.retry == nil {
 		m.retry = time.AfterFunc(retry, func() {
@@ -858,6 +883,9 @@ type gstGroup struct {
 	lastKF  time.Time
 	nextSub atomic.Uint64
 	frames  atomic.Uint64
+	// kfWanted makes the frame gate pass the next frame, so a keyframe request is answered at
+	// once even on a still picture.
+	kfWanted atomic.Bool
 }
 
 func (m *gstMixer) AddOutput(spec OutputSpec, view View, onPacket func(*rtp.Packet)) (Output, error) {
@@ -984,20 +1012,38 @@ func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error
 		m.stopElements(chain)
 		return nil, fmt.Errorf("cannot link output group: %v", r)
 	}
-	m.gateFrames(v, spec, queue.GetStaticPad("src"))
+	g.gateFrames(queue.GetStaticPad("src"))
 	m.log.Infow("video mixer encoder started", "spec", spec.String(), "encoder", encName, "view", v.view.String())
 	return g, nil
 }
 
-// gateFrames keeps an encoder branch at the mixer's frame rate (see frameGate).
-func (m *gstMixer) gateFrames(v *gstView, spec OutputSpec, pad *gst.Pad) {
+// gateEvery is how often each encoder logs what its frame gate did.
+const gateEvery = 30 * time.Second
+
+// gateFrames decides which composed frames reach the encoder (see frameGate).
+func (g *gstGroup) gateFrames(pad *gst.Pad) {
+	m, v := g.m, g.view
 	gate := newFrameGate(m.conf.FPS)
+	var logged time.Time
+	var last frameGate
 	pad.AddProbe(gst.PadProbeTypeBuffer, func(_ *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
-		if gate.pass(time.Now()) {
-			return gst.PadProbeOK
+		now := time.Now()
+		kf := g.kfWanted.Load()
+		ok := gate.pass(now, v.gen.Load(), kf)
+		if ok && kf {
+			g.kfWanted.Store(false)
 		}
-		if n := gate.dropped; n == 1 || n%300 == 0 {
-			m.log.Infow("video mixer behind: encoder skipping late frames", "view", v.view.String(), "spec", spec.String(), "count", n)
+		if logged.IsZero() {
+			logged = now
+		} else if now.Sub(logged) >= gateEvery {
+			secs := now.Sub(logged).Seconds()
+			m.log.Infow("video mixer encoder rate", "view", v.view.String(), "spec", g.spec.String(),
+				"fps", fmt.Sprintf("%.1f", float64(gate.passed-last.passed)/secs),
+				"encoded", gate.passed-last.passed, "unchanged", gate.skipped-last.skipped, "late", gate.dropped-last.dropped)
+			logged, last = now, *gate
+		}
+		if ok {
+			return gst.PadProbeOK
 		}
 		return gst.PadProbeDrop
 	})
@@ -1055,6 +1101,7 @@ func (g *gstGroup) forceKeyframe(force bool) {
 	if pad := g.enc.GetStaticPad("src"); pad != nil {
 		pad.SendEvent(ev)
 	}
+	g.kfWanted.Store(true)
 }
 
 // removeSub drops a subscriber; the last one stops the group's encoder, and the view's last
