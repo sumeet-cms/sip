@@ -331,6 +331,11 @@ func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint
 		rtcpSess.OnRTPReceived(&pkt.Header, time.Now())
 
 		if pkt.SSRC != lastSSRC {
+			if lastSSRC != 0 {
+				// A new stream from the far end: the room's decoder needs its keyframe.
+				v.log.Infow("SIP video stream changed", "oldSSRC", lastSSRC, "ssrc", pkt.SSRC)
+				v.RequestKeyframe()
+			}
 			lastSSRC = pkt.SSRC
 			v.peerSSRC.Store(pkt.SSRC)
 			haveSeq = false

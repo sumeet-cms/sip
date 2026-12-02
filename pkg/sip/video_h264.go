@@ -97,7 +97,23 @@ type h264Passthrough struct {
 	haveParamsTS bool
 	seqOffset    uint16
 	injected     uint64
+
+	// The room sees one stream however many the far end sends: when it starts a new one (a new
+	// SSRC, with its own sequence numbers and timestamps, as Webex does after its first seconds),
+	// numbering carries on from the last packet forwarded. Otherwise the jump makes the room drop
+	// every packet of the new stream.
+	ssrc     uint32
+	started  bool
+	tsOffset uint32
+	lastSeq  uint16 // the last sequence number and timestamp forwarded
+	lastTS   uint32
+	haveLast bool
+	restarts uint64
 }
+
+// streamGapTS is the timestamp step between the last frame of a stream and the first of the next:
+// one frame at 30 fps on the 90 kHz video clock.
+const streamGapTS = 3000
 
 func newH264Passthrough(sprop [][]byte) *h264Passthrough {
 	p := &h264Passthrough{}
@@ -126,6 +142,16 @@ const maxForwardPayload = 1200
 // when its payload is larger than the room accepts. Sequence numbers after added packets are
 // shifted to make room. The returned packets alias h, and payload when it is not split.
 func (p *h264Passthrough) process(h *rtp.Header, payload []byte, out []rtp.Packet) []rtp.Packet {
+	if !p.started {
+		p.started = true
+		p.ssrc = h.SSRC
+	} else if h.SSRC != p.ssrc {
+		p.ssrc = h.SSRC
+		p.seqOffset = p.lastSeq + 1 - h.SequenceNumber
+		p.tsOffset = p.lastTS + streamGapTS - h.Timestamp
+		p.haveParamsTS = false
+		p.restarts++
+	}
 	info := inspectH264(payload)
 	if info.sps != nil {
 		p.sps = append(p.sps[:0], info.sps...)
@@ -166,8 +192,15 @@ func (p *h264Passthrough) process(h *rtp.Header, payload []byte, out []rtp.Packe
 	}
 	for i := range out {
 		out[i].SequenceNumber = h.SequenceNumber + p.seqOffset + uint16(i)
+		out[i].Timestamp = h.Timestamp + p.tsOffset
 	}
 	p.seqOffset += uint16(len(out) - 1)
+	if n := len(out); n > 0 && (!p.haveLast || out[n-1].SequenceNumber-p.lastSeq < 0x8000) {
+		// Only forward progress: a late packet of this stream must not pull the numbering back.
+		p.lastSeq = out[n-1].SequenceNumber
+		p.lastTS = out[n-1].Timestamp
+		p.haveLast = true
+	}
 	return out
 }
 

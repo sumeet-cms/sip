@@ -139,3 +139,41 @@ func TestH264PassthroughUnpacksOversizedSTAPA(t *testing.T) {
 	assert.Equal(t, [][]byte{sps, pps, sei}, nalsOf(t, out))
 	assert.True(t, out[len(out)-1].Marker)
 }
+
+func TestH264PassthroughNewStream(t *testing.T) {
+	p := newH264Passthrough(nil)
+	var out []rtp.Packet
+	// Webex's first stream...
+	h := rtp.Header{PayloadType: 96, SSRC: 0xce23ed67, SequenceNumber: 43119, Timestamp: 4283267173, Marker: true}
+	out = p.process(&h, nal(0x41, 100), out)
+	require.Len(t, out, 1)
+	assert.Equal(t, uint16(43119), out[0].SequenceNumber, "the first stream passes unchanged")
+	assert.Equal(t, uint32(4283267173), out[0].Timestamp)
+	h.SequenceNumber, h.Timestamp = 43120, 4283270173
+	out = p.process(&h, nal(0x41, 100), out)
+	lastSeq, lastTS := out[0].SequenceNumber, out[0].Timestamp
+
+	// ...then its real one, numbered from scratch: the room's stream carries on.
+	h = rtp.Header{PayloadType: 96, SSRC: 0x4c361efb, SequenceNumber: 9832, Timestamp: 3681200661, Marker: true}
+	out = p.process(&h, nal(0x41, 100), out)
+	require.Len(t, out, 1)
+	assert.Equal(t, lastSeq+1, out[0].SequenceNumber)
+	assert.Equal(t, lastTS+streamGapTS, out[0].Timestamp)
+	h.SequenceNumber, h.Timestamp = 9833, 3681203661
+	out = p.process(&h, nal(0x41, 100), out)
+	assert.Equal(t, lastSeq+2, out[0].SequenceNumber)
+	assert.Equal(t, lastTS+streamGapTS+3000, out[0].Timestamp)
+
+	// A late packet of the new stream keeps its place without pulling the numbering back.
+	h.SequenceNumber, h.Timestamp = 9831, 3681197661
+	out = p.process(&h, nal(0x41, 100), out)
+	assert.Equal(t, lastSeq, out[0].SequenceNumber)
+	h.SequenceNumber, h.Timestamp = 9834, 3681206661
+	out = p.process(&h, nal(0x41, 1500), out)
+	require.Greater(t, len(out), 1, "split")
+	assert.Equal(t, lastSeq+3, out[0].SequenceNumber)
+	for _, o := range out {
+		assert.Equal(t, lastTS+streamGapTS+6000, o.Timestamp)
+	}
+	assert.Equal(t, uint64(1), p.restarts)
+}
