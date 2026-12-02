@@ -630,6 +630,30 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 				return psrpc.NewErrorf(psrpc.Unavailable, "extension %s is offline", callee)
 			}
 		}
+	} else if cm.registrar != nil {
+		// A caller outside our domain (a Webex or Zoom room, any SIP address) to a registered
+		// extension of ours rings it like a call between extensions, unauthenticated, with the
+		// caller's own address as its caller ID. Anything else is a meeting, as below.
+		if callee, ok := cm.registrar.ExtensionOf(req.Recipient); ok {
+			if all, err := cm.extensionBindings(ctx, callee); err != nil {
+				log.Warnw("cannot look up extension", err, "extension", callee)
+			} else if len(all) > 0 {
+				caller := registrar.Caller{Extension: from.User, Host: from.Host}
+				if caller.Host == "" {
+					caller.Host = req.Source()
+				}
+				if f := req.From(); f != nil {
+					caller.DisplayName = f.DisplayName
+				}
+				if caller.Extension == "" {
+					caller.Extension = "anonymous"
+				}
+				log = log.WithValues("callerAddress", caller.Extension+"@"+caller.Host)
+				cc.log = log
+				log.Infow("outside caller to an extension", "extension", callee)
+				pbx = cm.newPBXCall(log, caller, callee, all, nil, string(cc.ID()))
+			}
+		}
 	}
 	if pbx != nil {
 		state = cm.newState(AuthInfo{Result: AuthAccept}, cc)

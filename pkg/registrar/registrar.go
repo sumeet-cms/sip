@@ -544,11 +544,17 @@ func (r *Registrar) HandleRegister(ctx context.Context, req *sip.Request, tx sip
 	}
 }
 
-// Caller is an authenticated registered endpoint placing a call.
+// Caller is who places an extension call: an authenticated registered endpoint, or a caller
+// outside our domain (a Webex or Zoom room, any SIP address) ringing one of our extensions.
 type Caller struct {
-	Extension   string
+	Extension   string // for an outside caller, the user part of its address
 	DisplayName string
+	// Host is set only for an outside caller: the host of its address, which is not ours.
+	Host string
 }
+
+// External reports whether the caller is outside our domain (not a registered endpoint).
+func (c Caller) External() bool { return c.Host != "" }
 
 // AuthenticateCall authenticates an INVITE from a registered endpoint (407 challenge).
 // When it returns false, the request has been answered.

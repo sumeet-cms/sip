@@ -194,3 +194,27 @@ func TestPBXRoomCallRingingTimeout(t *testing.T) {
 	p = cm.newPBXRoomCall(logger.GetLogger(), req, registrar.Caller{Extension: "daakia"}, "1001", []*registrar.Binding{desk})
 	assert.Equal(t, 60*time.Second, p.legRingingTimeout(), "the room's request decides how long devices ring")
 }
+
+func TestPBXOutsideCaller(t *testing.T) {
+	cm := newPBXTestManager(t)
+	bindings := []*registrar.Binding{{Contact: "sip:1003@192.168.1.30", Received: "203.0.113.30:5060"}}
+
+	// A Webex room calling 1003: its own room, and its own address as the caller ID.
+	webex := registrar.Caller{Extension: "26449091944", DisplayName: "Webex", Host: "meet309.webex.com"}
+	require.True(t, webex.External())
+	p := cm.newPBXCall(logger.GetLogger(), webex, "1003", bindings, nil, "SCL_PFLCCwtQYYvu")
+	assert.Equal(t, "ext-in-PFLCCwtQYYvu", p.room, "a room of this call only")
+	assert.Equal(t, "sip:26449091944@meet309.webex.com", p.callerURI())
+	assert.Len(t, p.bindings, 1, "the extension's device rings")
+
+	// An outside user named like one of our extensions never joins that extension's room.
+	spoof := registrar.Caller{Extension: "1001", Host: "evil.example.com"}
+	q := cm.newPBXCall(logger.GetLogger(), spoof, "1003", bindings, nil, "SCL_abcdefgh")
+	assert.NotEqual(t, "ext-1001", q.room)
+	assert.Equal(t, "sip:1001@evil.example.com", q.callerURI())
+
+	// A registered caller keeps its extension's room and our domain.
+	own := cm.newPBXCall(logger.GetLogger(), registrar.Caller{Extension: "1001"}, "1003", bindings, nil, "SCL_x")
+	assert.Equal(t, "ext-1001", own.room)
+	assert.Equal(t, "sip:1001@crc.daakia.ai", own.callerURI())
+}

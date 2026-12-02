@@ -122,6 +122,29 @@ func (cm *callManager) extensionBindings(ctx context.Context, number string) ([]
 	return cm.registrar.LookupAll(ctx, number)
 }
 
+// pbxRoom is the room of an extension call: the caller extension's own room, or for a caller
+// outside our domain a room of that one call, so an outside user named like one of our
+// extensions never lands in that extension's room.
+func pbxRoom(prefix string, caller registrar.Caller, callID string) string {
+	if !caller.External() {
+		return prefix + caller.Extension
+	}
+	id := callID
+	if i := strings.LastIndexByte(id, '_'); i >= 0 {
+		id = id[i+1:]
+	}
+	return prefix + "in-" + id
+}
+
+// callerURI is the caller's address as callee devices see it (the From of their INVITE).
+func (p *pbxCall) callerURI() string {
+	host := p.cm.registrar.Domain()
+	if p.caller.External() {
+		host = p.caller.Host
+	}
+	return "sip:" + p.caller.Extension + "@" + host
+}
+
 // pbxIdentity is a participant identity for one side of one call: an extension may be in a call
 // twice (e.g. calling from two devices), and identities must be unique in a room.
 func pbxIdentity(ext, callID string) string {
@@ -154,7 +177,7 @@ func (cm *callManager) newPBXCall(log logger.Logger, caller registrar.Caller, ca
 		caller:   caller,
 		callee:   callee,
 		bindings: bindings,
-		room:     cm.registrar.Config().RoomPrefix + caller.Extension,
+		room:     pbxRoom(cm.registrar.Config().RoomPrefix, caller, callID),
 		callID:   callID,
 		answered: make(chan struct{}),
 		ringing:  make(chan struct{}),
@@ -328,7 +351,7 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 		SipToHeader:   &livekit.SIPNamedDest{Uri: &livekit.SIPNamedDest_Raw{Raw: "sip:" + p.callee + "@" + domain}},
 		SipFromHeader: &livekit.SIPNamedDest{
 			DisplayName: p.caller.DisplayName,
-			Uri:         &livekit.SIPNamedDest_Raw{Raw: "sip:" + p.caller.Extension + "@" + domain},
+			Uri:         &livekit.SIPNamedDest_Raw{Raw: p.callerURI()},
 		},
 		Transport:             sipTransportOf(b.Transport),
 		RoomName:              p.room,
