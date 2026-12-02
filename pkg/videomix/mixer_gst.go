@@ -270,8 +270,52 @@ type gstInput struct {
 	tee     *gst.Element
 	links   map[*gstView]*gstLink // guarded by gstMixer.mu
 
+	added   time.Time
+	packets atomic.Uint64 // RTP packets written
+	frames  atomic.Uint64 // frames decoded
+	watch   *time.Timer   // warns when no frame is decoded
+
 	mu  sync.Mutex
 	buf []byte
+}
+
+// inputNoPictureAfter is how long an input may take to decode its first frame before the
+// mixer warns: until then its tile is black.
+const inputNoPictureAfter = 5 * time.Second
+
+// watchInput logs an input's first decoded frame, and warns when it has none in time:
+// a tile stays black until then (no keyframe yet, or a stream the decoder rejects).
+func (m *gstMixer) watchInput(in *gstInput) {
+	if pad := in.tee.GetStaticPad("sink"); pad != nil {
+		pad.AddProbe(gst.PadProbeTypeBuffer, func(pad *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
+			if in.frames.Add(1) == 1 {
+				w, h := capsSize(pad)
+				m.log.Infow("video mixer input decoding", "id", in.id, "owner", in.info.Owner,
+					"width", w, "height", h, "after", time.Since(in.added).Round(time.Millisecond), "packets", in.packets.Load())
+			}
+			return gst.PadProbeOK
+		})
+	}
+	in.watch = time.AfterFunc(inputNoPictureAfter, func() {
+		if in.frames.Load() == 0 {
+			m.log.Warnw("video mixer input has no picture", nil, "id", in.id, "owner", in.info.Owner,
+				"after", time.Since(in.added).Round(time.Millisecond), "packets", in.packets.Load())
+		}
+	})
+}
+
+// capsSize is the frame size in a pad's current caps, or zeros.
+func capsSize(pad *gst.Pad) (int, int) {
+	caps := pad.GetCurrentCaps()
+	if caps == nil || caps.GetSize() == 0 {
+		return 0, 0
+	}
+	st := caps.GetStructureAt(0)
+	w, _ := st.GetValue("width")
+	h, _ := st.GetValue("height")
+	wi, _ := w.(int)
+	hi, _ := h.(int)
+	return wi, hi
 }
 
 func (m *gstMixer) newViewLocked(view View) (*gstView, error) {
@@ -468,7 +512,8 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 		_ = m.pipeline.RemoveMany(chain...)
 		return nil, err
 	}
-	in := &gstInput{id: id, info: info, visible: true, src: src, elems: chain, tee: tee, links: make(map[*gstView]*gstLink)}
+	in := &gstInput{id: id, info: info, visible: true, src: src, elems: chain, tee: tee, links: make(map[*gstView]*gstLink), added: time.Now()}
+	m.watchInput(in)
 	for _, v := range m.views {
 		if err := m.linkLocked(in, v); err != nil {
 			m.log.Warnw("cannot link video input to view", err, "id", id, "view", v.view.String())
@@ -480,7 +525,7 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 	m.inputs[id] = in
 	m.order = append(m.order, id)
 	m.relayoutLocked()
-	m.log.Debugw("video mixer input added", "id", id, "owner", info.Owner, "kind", info.Kind, "codec", info.Codec, "decoder", dec)
+	m.log.Infow("video mixer input added", "id", id, "owner", info.Owner, "kind", info.Kind, "codec", info.Codec, "decoder", dec)
 	return in, nil
 }
 
@@ -530,6 +575,7 @@ func (in *gstInput) WriteRTP(p *rtp.Packet) error {
 	}
 	buf := gst.NewBufferFromBytes(b) // copies into GStreamer memory
 	in.mu.Unlock()
+	in.packets.Add(1)
 	if r := in.src.PushBuffer(buf); r != gst.FlowOK {
 		return fmt.Errorf("push: %v", r)
 	}
@@ -562,6 +608,9 @@ func (m *gstMixer) removeLocked(id string) {
 		return
 	}
 	delete(m.inputs, id)
+	if in.watch != nil {
+		in.watch.Stop()
+	}
 	m.order = slices.DeleteFunc(m.order, func(s string) bool { return s == id })
 	m.relayoutLocked()
 
@@ -580,7 +629,8 @@ func (m *gstMixer) removeLocked(id string) {
 	}
 	in.links = nil
 	waitThen(&wg, func() { m.stopElements(elems) })
-	m.log.Debugw("video mixer input removed", "id", id)
+	m.log.Infow("video mixer input removed", "id", id, "owner", in.info.Owner,
+		"duration", time.Since(in.added).Round(time.Second), "packets", in.packets.Load(), "frames", in.frames.Load())
 }
 
 // overlayZOrder keeps a grid's overlay above its cameras.
