@@ -132,7 +132,7 @@ type videoPublisher interface {
 	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
 	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter, gridWhenGroup bool) *videoForwarder
 	videoHubTarget() (videoHubTarget, bool)
-	// localIdentity is the call's participant identity: composed pictures sent to the call leave it out.
+	// localIdentity is the call's participant identity.
 	localIdentity() string
 }
 
@@ -254,9 +254,8 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 	if videomix.Available() {
 		// Screen shares, VP8/VP9 cameras and rooms with no camera on are sent transcoded.
 		composite = func(view videomix.View, onPacket func(*rtp.Packet)) (func(), func() bool, func(), error) {
-			if view.Solo == "" {
-				view.Exclude = pub.localIdentity()
-			}
+			// Every SIP/H.323 endpoint gets the same grid, itself included: endpoints with the
+			// same output spec then share one compositor and one encoder.
 			out, ready, release, err := subscribeComposite(log, v, pub, opts, view, onPacket)
 			if err != nil {
 				return nil, nil, nil, err
@@ -278,7 +277,7 @@ func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *
 	if !videomix.Available() {
 		return nil, videomix.ErrUnavailable
 	}
-	view := videomix.View{Exclude: pub.localIdentity()}
+	view := videomix.View{} // the shared grid, see connectVideo
 	out, _, release, err := subscribeComposite(log, v, pub, opts, view, func(p *rtp.Packet) {
 		_ = v.WriteRTP(&p.Header, p.Payload)
 	})

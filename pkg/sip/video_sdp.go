@@ -41,9 +41,10 @@ const (
 	videoPTMode0 = 97
 	// Constrained Baseline, level 3.1: the profile browsers and LiveKit use by default (RFC 6184 §8.1).
 	defaultProfileLevelID = "42e01f"
-	// Receive capabilities above level 3.1, so peers may send us up to 1080p30 (RFC 6184 §8.1, max-fs/max-mbps).
-	recvMaxFS   = 8160
-	recvMaxMBPS = 244800
+	// What peers may send us: 720p30 (RFC 6184 §8.1, max-fs/max-mbps). Room viewers and the grid
+	// are 720p; a 1080p stream would only cost the bridge a larger decode.
+	recvMaxFS   = 3600
+	recvMaxMBPS = 108000
 
 	defaultVideoBitrateKbps = 2048
 )
@@ -509,6 +510,8 @@ func answerVideo(sess *psdp.SessionDescription, m *psdp.MediaDescription, port i
 	if f.params.LevelAsymmetry {
 		params += ";level-asymmetry-allowed=1"
 	}
+	// Receive limits hold in an answer too (RFC 6184 §8.2.2): a peer that offered 1080p sends 720p.
+	params += fmt.Sprintf(";max-mbps=%d;max-fs=%d", recvMaxMBPS, recvMaxFS)
 	attrs := h264Attributes(f.pt, params, fb)
 	if v.rtcpMux {
 		attrs = append(attrs, psdp.Attribute{Key: "rtcp-mux"})

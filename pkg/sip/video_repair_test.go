@@ -142,3 +142,10 @@ func TestNeedsRepair(t *testing.T) {
 	recvOnly := &VideoConfig{PeerDirection: psdp.DirectionRecvOnly}
 	require.False(t, needsRepair(recvOnly), "the endpoint sends no video")
 }
+
+// The re-encoded video runs at the configured composite frame rate, not the endpoint's 30 fps.
+func TestRepairMixerConfigKeepsFPS(t *testing.T) {
+	conf := repairMixerConfig(logger.GetLogger(), videomix.Config{Width: 1280, Height: 720, FPS: 15, OnLayout: func() {}})
+	require.Equal(t, 15, conf.FPS)
+	require.Nil(t, conf.OnLayout)
+}

@@ -155,8 +155,8 @@ func TestVideoAnswerCiscoOffer(t *testing.T) {
 	assert.Equal(t, "video", video.MediaName.Media)
 	assert.Equal(t, m.video.Port(), video.MediaName.Port.Value)
 	assert.Equal(t, []string{"126"}, video.MediaName.Formats, "mode 1 payload type chosen")
-	assert.Equal(t, []string{"126 profile-level-id=428016;packetization-mode=1"}, attrValues(video, "fmtp"),
-		"profile and level echoed as offered; peer's max-* receive caps are not echoed")
+	assert.Equal(t, []string{"126 profile-level-id=428016;packetization-mode=1;max-mbps=108000;max-fs=3600"}, attrValues(video, "fmtp"),
+		"profile and level echoed as offered; our own receive limit (720p30), not the peer's 1080p")
 	assert.ElementsMatch(t, []string{"126 ccm fir", "126 nack pli", "126 ccm tmmbr"}, attrValues(video, "rtcp-fb"))
 	assert.Empty(t, attrValues(video, "rtcp-mux"), "not offered, not answered")
 	assert.Equal(t, []string{"main"}, attrValues(video, "content"))
@@ -283,6 +283,7 @@ func TestVideoOffer(t *testing.T) {
 	assert.Contains(t, fmtps[0], "packetization-mode=1")
 	assert.Contains(t, fmtps[0], "profile-level-id=42e01f")
 	assert.Contains(t, fmtps[1], "packetization-mode=0")
+	assert.Contains(t, fmtps[0], "max-mbps=108000;max-fs=3600", "peers send us at most 720p30")
 	assert.Contains(t, attrValues(video, "rtcp-fb"), "96 ccm fir")
 	_, mux := video.Attribute("rtcp-mux")
 	assert.True(t, mux)

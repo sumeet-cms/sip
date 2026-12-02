@@ -319,7 +319,9 @@ func capsSize(pad *gst.Pad) (int, int) {
 }
 
 func (m *gstMixer) newViewLocked(view View) (*gstView, error) {
-	rawCaps := fmt.Sprintf("video/x-raw,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
+	// I420, the encoders' format: the compositor blends straight into it, and no encoder branch
+	// converts every frame from the compositor's default AYUV.
+	rawCaps := fmt.Sprintf("video/x-raw,format=I420,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
 	// A live black background keeps the compositor producing frames when no input is shown.
 	els, err := newElements("videotestsrc", "compositor", "tee")
 	if err != nil {
@@ -977,8 +979,23 @@ func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error
 		m.stopElements(chain)
 		return nil, fmt.Errorf("cannot link output group: %v", r)
 	}
+	m.gateFrames(v, spec, queue.GetStaticPad("src"))
 	m.log.Infow("video mixer encoder started", "spec", spec.String(), "encoder", encName, "view", v.view.String())
 	return g, nil
+}
+
+// gateFrames keeps an encoder branch at the mixer's frame rate (see frameGate).
+func (m *gstMixer) gateFrames(v *gstView, spec OutputSpec, pad *gst.Pad) {
+	gate := newFrameGate(m.conf.FPS)
+	pad.AddProbe(gst.PadProbeTypeBuffer, func(_ *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
+		if gate.pass(time.Now()) {
+			return gst.PadProbeOK
+		}
+		if n := gate.dropped; n == 1 || n%300 == 0 {
+			m.log.Infow("video mixer behind: encoder skipping late frames", "view", v.view.String(), "spec", spec.String(), "count", n)
+		}
+		return gst.PadProbeDrop
+	})
 }
 
 func (g *gstGroup) onSample(sink *app.Sink) gst.FlowReturn {

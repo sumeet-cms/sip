@@ -60,12 +60,7 @@ func newVideoRepair(log logger.Logger, mconf videomix.Config, bitrateKbps int) *
 	if !videomix.Available() {
 		return nil
 	}
-	mconf.Log = log
-	mconf.OnLayout = nil
-	if mconf.FPS < 30 {
-		mconf.FPS = 30 // the endpoint's own frame rate, typically 30
-	}
-	m, err := videomix.New(mconf)
+	m, err := videomix.New(repairMixerConfig(log, mconf))
 	if err != nil {
 		log.Debugw("cannot prepare video repair", "error", err)
 		return nil
@@ -83,6 +78,15 @@ func newVideoRepair(log logger.Logger, mconf videomix.Config, bitrateKbps int) *
 		spec:  videomix.OutputSpec{Width: mconf.Width, Height: mconf.Height, BitrateKbps: bitrateKbps, PacketizationMode: 1},
 		ssrc:  rand.Uint32(),
 	}
+}
+
+// repairMixerConfig is the mixer configuration of a call's repair. The re-encoded video runs at
+// the configured composite frame rate (video.composite.fps), like the grid: re-encoding at the
+// endpoint's own 30 fps doubles the encoder's work for little gain.
+func repairMixerConfig(log logger.Logger, mconf videomix.Config) videomix.Config {
+	mconf.Log = log
+	mconf.OnLayout = nil
+	return mconf
 }
 
 // decode feeds one packet of the endpoint's stream, as forwarded to the room.

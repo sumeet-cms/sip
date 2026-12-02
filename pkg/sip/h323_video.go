@@ -34,9 +34,9 @@ import (
 // keyframe requests.
 
 const (
-	// h323VideoReceiveLevel is the H.264 level we receive from endpoints: 4.0 (1080p30). Room
-	// subscribers decode it; the bit rate is capped by video.max_bitrate_kbps.
-	h323VideoReceiveLevel = 40
+	// h323VideoReceiveLevel is the H.264 level we receive from endpoints: 3.1 (720p30), what room
+	// viewers and the grid show; the bit rate is capped by video.max_bitrate_kbps.
+	h323VideoReceiveLevel = 31
 	// h323VideoSendLevel is the most we send: 3.1 (720p30), what room cameras and the grid are.
 	h323VideoSendLevel = 31
 )
