@@ -319,9 +319,9 @@ func capsSize(pad *gst.Pad) (int, int) {
 }
 
 func (m *gstMixer) newViewLocked(view View) (*gstView, error) {
-	// I420, the encoders' format: the compositor blends straight into it, and no encoder branch
-	// converts every frame from the compositor's default AYUV.
-	rawCaps := fmt.Sprintf("video/x-raw,format=I420,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
+	// No format: the compositor must work in a format with alpha (AYUV). In I420 it drops the
+	// overlay's alpha, and the overlay's transparent areas turn black over every camera.
+	rawCaps := fmt.Sprintf("video/x-raw,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
 	// A live black background keeps the compositor producing frames when no input is shown.
 	els, err := newElements("videotestsrc", "compositor", "tee")
 	if err != nil {
