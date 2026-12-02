@@ -335,6 +335,11 @@ func (m *gstMixer) newViewLocked(view View) (*gstView, error) {
 		return nil, err
 	}
 	comp.SetArg("background", "black")
+	// Start the output at the first frame (the live background's: the pipeline's running time
+	// now). The default, zero, makes a view added to a running pipeline (a call's repair, a grid
+	// when a third person joins) first produce every frame since the pipeline started, as fast
+	// as it can and all showing a stale picture: minutes of frozen video at full CPU.
+	comp.SetArg("start-time-selection", "first")
 	outCaps, err := capsFilter(rawCaps)
 	if err != nil {
 		return nil, err
