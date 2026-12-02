@@ -211,6 +211,17 @@ func hubToken(t videoHubTarget) (string, error) {
 		ToJWT()
 }
 
+// hubCodecs is what the hub can decode well. VP9 (Daakia's browsers publish it with scalable layers,
+// L3T3_KEY) and AV1 are left out: told so, LiveKit sends the hub each camera's backup codec (VP8)
+// instead, and every other subscriber keeps getting the primary. With VP9 SVC the decoder yielded
+// no frames, and SIP endpoints got no picture from the room.
+var hubCodecs = []livekit.Codec{
+	{Mime: "video/H264"}, // constrained baseline 42e01f, packetization-mode 1
+	{Mime: "video/H264", FmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"},
+	{Mime: "video/VP8"},
+	{Mime: "audio/opus"},
+}
+
 func connectHubRoom(h *videoHub) (hubRoom, error) {
 	token, err := hubToken(h.target)
 	if err != nil {
@@ -254,7 +265,10 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 			},
 		},
 	}
-	room, err := lksdk.ConnectToRoomWithToken(h.target.WsURL, token, cb, lksdk.WithAutoSubscribe(false))
+	room, err := lksdk.ConnectToRoomWithToken(h.target.WsURL, token, cb,
+		lksdk.WithAutoSubscribe(false),
+		lksdk.WithCodecs(hubCodecs),
+	)
 	if err != nil {
 		return nil, err
 	}
