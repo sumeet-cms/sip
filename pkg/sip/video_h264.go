@@ -115,8 +115,16 @@ func newH264Passthrough(sprop [][]byte) *h264Passthrough {
 	return p
 }
 
-// process returns the packets to forward for one incoming packet: either the packet itself,
-// or an injected parameter-set packet followed by it. The returned packets alias h and payload.
+// maxForwardPayload is the largest RTP payload the room accepts: LiveKit's Go SDK refuses any
+// packet with more (its LimitSizeInterceptor, 1200 bytes), dropping it without a word. SIP
+// endpoints often send up to their path MTU (a Zoom room connector about 1200-1215 bytes), so their
+// larger packets, much of every keyframe, would be lost and the picture never decode.
+const maxForwardPayload = 1200
+
+// process returns the packets to forward for one incoming packet: the packet itself, preceded by
+// an injected parameter-set packet when an IDR arrives without them, and split into FU-A fragments
+// when its payload is larger than the room accepts. Sequence numbers after added packets are
+// shifted to make room. The returned packets alias h, and payload when it is not split.
 func (p *h264Passthrough) process(h *rtp.Header, payload []byte, out []rtp.Packet) []rtp.Packet {
 	info := inspectH264(payload)
 	if info.sps != nil {
@@ -134,18 +142,96 @@ func (p *h264Passthrough) process(h *rtp.Header, payload []byte, out []rtp.Packe
 	if info.idrStart && len(p.sps) != 0 && len(p.pps) != 0 && !(p.haveParamsTS && p.paramsTS == h.Timestamp) {
 		params := rtp.Packet{Header: *h, Payload: p.stapA()}
 		params.Marker = false
-		params.SequenceNumber = h.SequenceNumber + p.seqOffset
 		params.Extension = false
 		params.Extensions = nil
 		out = append(out, params)
-		p.seqOffset++
 		p.injected++
 		p.paramsTS = h.Timestamp
 		p.haveParamsTS = true
 	}
-	pkt := rtp.Packet{Header: *h, Payload: payload}
-	pkt.SequenceNumber = h.SequenceNumber + p.seqOffset
-	return append(out, pkt)
+	for i, frag := range splitH264(payload, maxForwardPayload) {
+		pkt := rtp.Packet{Header: *h, Payload: frag}
+		if i > 0 {
+			// Only the original packet carries header extensions and, at its end, the marker.
+			pkt.Extension = false
+			pkt.Extensions = nil
+		}
+		out = append(out, pkt)
+	}
+	if n := len(out); n > 1 {
+		for i := range out[:n-1] {
+			out[i].Marker = false
+		}
+		out[n-1].Marker = h.Marker
+	}
+	for i := range out {
+		out[i].SequenceNumber = h.SequenceNumber + p.seqOffset + uint16(i)
+	}
+	p.seqOffset += uint16(len(out) - 1)
+	return out
+}
+
+// splitH264 returns payload as it is when it fits in max bytes, else as FU-A fragments that do
+// (RFC 6184 §5.8): a single NAL unit is fragmented, an FU-A fragment is split further, and an
+// aggregate (STAP-A) is unpacked into its NAL units, each sent alone or fragmented. Anything else
+// is returned as it is.
+func splitH264(payload []byte, max int) [][]byte {
+	if len(payload) <= max || len(payload) < 2 {
+		return [][]byte{payload}
+	}
+	typ := payload[0] & nalTypeOf
+	switch {
+	case typ >= 1 && typ <= 23:
+		return fragmentNAL(payload, max)
+	case typ == nalFUA:
+		ind, hdr := payload[0], payload[1]
+		return fuFragments(ind, hdr&nalTypeOf, hdr&0x80 != 0, hdr&0x40 != 0, payload[2:], max)
+	case typ == nalSTAPA:
+		var frags [][]byte
+		b := payload[1:]
+		for len(b) > 2 {
+			size := int(binary.BigEndian.Uint16(b))
+			b = b[2:]
+			if size == 0 || size > len(b) {
+				return [][]byte{payload} // malformed: leave it to the receiver
+			}
+			frags = append(frags, splitH264(b[:size], max)...)
+			b = b[size:]
+		}
+		return frags
+	}
+	return [][]byte{payload}
+}
+
+// fragmentNAL sends one NAL unit as FU-A fragments.
+func fragmentNAL(nal []byte, max int) [][]byte {
+	ind := nal[0]&0xe0 | nalFUA // F and NRI of the NAL unit
+	return fuFragments(ind, nal[0]&nalTypeOf, true, true, nal[1:], max)
+}
+
+// fuFragments cuts data into FU-A fragments of at most max bytes each. start and end say whether
+// data begins and ends the NAL unit: only the first fragment may carry S, only the last E.
+func fuFragments(ind, typ byte, start, end bool, data []byte, max int) [][]byte {
+	chunk := max - 2
+	n := (len(data) + chunk - 1) / chunk
+	if n == 0 {
+		n = 1
+	}
+	frags := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		lo, hi := i*chunk, min((i+1)*chunk, len(data))
+		hdr := typ
+		if start && i == 0 {
+			hdr |= 0x80
+		}
+		if end && i == n-1 {
+			hdr |= 0x40
+		}
+		f := make([]byte, 0, 2+hi-lo)
+		f = append(f, ind, hdr)
+		frags = append(frags, append(f, data[lo:hi]...))
+	}
+	return frags
 }
 
 // stapA packs the cached SPS and PPS into one STAP-A payload (RFC 6184 §5.7.1).

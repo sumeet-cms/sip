@@ -299,6 +299,8 @@ func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint
 		lastSeq  uint16
 		lastSSRC uint32
 		haveSeq  bool
+		// The first packet the room refuses is worth a warning: video is lost from then on.
+		refused bool
 	)
 	for {
 		n, err := in.Read(buf)
@@ -351,7 +353,13 @@ func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint
 		out = pass.process(&pkt.Header, pkt.Payload, out)
 		for i := range out {
 			if err := box.w.WriteRTP(&out[i]); err != nil {
-				v.log.Debugw("cannot forward video", "error", err)
+				if !refused {
+					refused = true
+					v.log.Warnw("room refused SIP video; the picture may not decode", err,
+						"payloadSize", len(out[i].Payload), "seq", out[i].SequenceNumber)
+				} else {
+					v.log.Debugw("cannot forward video", "error", err)
+				}
 				break
 			}
 		}
