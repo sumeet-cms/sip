@@ -74,7 +74,9 @@ type pbxCall struct {
 	projectID  string
 	maxCallDur time.Duration
 
-	answered chan struct{}       // closed when a callee leg answers
+	answered chan struct{} // closed when a callee leg answers
+	ringing  chan struct{} // closed when a callee device starts ringing
+	ringOnce sync.Once
 	failed   chan sip.StatusCode // receives the status for the caller when every leg failed
 
 	mu         sync.Mutex
@@ -153,8 +155,15 @@ func (cm *callManager) newPBXCall(log logger.Logger, caller registrar.Caller, ca
 		room:     cm.registrar.Config().RoomPrefix + caller.Extension,
 		callID:   callID,
 		answered: make(chan struct{}),
+		ringing:  make(chan struct{}),
 		failed:   make(chan sip.StatusCode, 1),
 	}
+}
+
+// legRinging is called when a callee device starts ringing (SIP 18x, H.323 Alerting), so the
+// caller hears ringback only once the callee really rings.
+func (p *pbxCall) legRinging() {
+	p.ringOnce.Do(func() { close(p.ringing) })
 }
 
 // dispatch is the caller leg's dispatch: join the caller's room, ring while the callee rings.
@@ -319,6 +328,7 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 			p.mu.Lock()
 			leg.call = c
 			p.mu.Unlock()
+			c.onRinging = p.legRinging
 		},
 	})
 	p.legDone(log, leg, err)
@@ -504,44 +514,51 @@ func (c *inboundCall) waitAnswer(ctx context.Context, timeout time.Duration, tim
 	})
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case <-p.answered:
-		return true, nil
-	case status := <-p.failed:
-		c.log().Infow("extension call not answered", "status", int(status))
-		c.close(ctx, EndCall{
-			Status: callRejected,
-			Term:   stats.ClientError(fmt.Sprintf("callee-%d", status)),
-			Reason: livekit.DisconnectReason_USER_UNAVAILABLE,
-			Code:   status,
-		})
-		return false, nil
-	case <-c.cc.Cancelled():
-		p.cancel()
-		c.closeWithCancelled(ctx)
-		return false, nil
-	case <-ctx.Done():
-		p.cancel()
-		c.closeWithHangup(ctx)
-		return false, nil
-	case <-c.lkRoom.Closed():
-		p.cancel()
-		c.closeWithHangup(ctx)
-		return false, errors.New("room closed")
-	case <-c.media.MediaTimeout():
-		p.cancel()
-		return false, c.mediaTimeout(ctx)
-	case end := <-c.endCall:
-		p.cancel()
-		c.close(ctx, end)
-		return false, nil
-	case <-timer.C:
-		p.cancel()
-		c.close(ctx, EndCall{
-			Status: callDropped,
-			Term:   stats.ClientError("no-answer"),
-			Code:   timeoutStatus,
-		})
-		return false, nil
+	ringing := p.ringing
+	for {
+		select {
+		case <-ringing:
+			ringing = nil
+			c.startRinging()
+			continue
+		case <-p.answered:
+			return true, nil
+		case status := <-p.failed:
+			c.log().Infow("extension call not answered", "status", int(status))
+			c.close(ctx, EndCall{
+				Status: callRejected,
+				Term:   stats.ClientError(fmt.Sprintf("callee-%d", status)),
+				Reason: livekit.DisconnectReason_USER_UNAVAILABLE,
+				Code:   status,
+			})
+			return false, nil
+		case <-c.cc.Cancelled():
+			p.cancel()
+			c.closeWithCancelled(ctx)
+			return false, nil
+		case <-ctx.Done():
+			p.cancel()
+			c.closeWithHangup(ctx)
+			return false, nil
+		case <-c.lkRoom.Closed():
+			p.cancel()
+			c.closeWithHangup(ctx)
+			return false, errors.New("room closed")
+		case <-c.media.MediaTimeout():
+			p.cancel()
+			return false, c.mediaTimeout(ctx)
+		case end := <-c.endCall:
+			p.cancel()
+			c.close(ctx, end)
+			return false, nil
+		case <-timer.C:
+			p.cancel()
+			c.close(ctx, EndCall{
+				Status: callDropped,
+				Term:   stats.ClientError("no-answer"),
+				Code:   timeoutStatus,
+			})
+			return false, nil
+		}
 	}
 }

@@ -58,13 +58,18 @@ type testEndpoint struct {
 	refuse byte // Q.850 cause to refuse with; 0 answers
 	calls  chan *call.Call
 	media  chan *call.Media
+	// holdAlert, when set, delays the endpoint's Alerting until it is closed.
+	holdAlert chan struct{}
 }
 
-func newTestEndpoint(t *testing.T, refuse byte) *testEndpoint {
+func newTestEndpoint(t *testing.T, refuse byte, opts ...func(e *testEndpoint)) *testEndpoint {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	e := &testEndpoint{ln: ln, refuse: refuse, calls: make(chan *call.Call, 4), media: make(chan *call.Media, 4)}
+	for _, o := range opts {
+		o(e)
+	}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -77,6 +82,9 @@ func newTestEndpoint(t *testing.T, refuse byte) *testEndpoint {
 					return
 				}
 				e.calls <- c
+				if e.holdAlert != nil {
+					<-e.holdAlert
+				}
 				_ = c.Alerting()
 				if e.refuse != 0 {
 					c.Reject(-1, e.refuse)
@@ -304,4 +312,64 @@ func TestRoomCallsExtensionFailures(t *testing.T) {
 	_, err = tt.h.manager.CreateSIPParticipant(ctx, roomRequest("3003", true))
 	require.ErrorAs(t, err, &st)
 	require.Equal(t, livekit.SIPStatusCode_SIP_STATUS_TEMPORARILY_UNAVAILABLE, st.Code)
+}
+
+// The caller hears ringback only once the callee's device rings.
+func TestH323RingbackOnCalleeAlerting(t *testing.T) {
+	hold := make(chan struct{})
+	e := newTestEndpoint(t, 0, func(e *testEndpoint) { e.holdAlert = hold })
+	tt := newH323Test(t, true, withExtension(t, e))
+	caller := dialExtension(t, tt, "2002")
+	select {
+	case <-e.calls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("callee not called")
+	}
+	select {
+	case <-caller.Alerting():
+		t.Fatal("caller alerted before the callee rings")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(hold)
+	select {
+	case <-caller.Alerting():
+	case <-time.After(5 * time.Second):
+		t.Fatal("caller not alerted once the callee rings")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := caller.Wait(ctx)
+	require.NoError(t, err)
+}
+
+// An extension that registered before but has no device now is unavailable, not a meeting.
+func TestH323OfflineExtension(t *testing.T) {
+	e := newTestEndpoint(t, 0)
+	tt := newH323Test(t, true, withExtension(t, e))
+	reg := tt.h.manager.registrar
+	_, err := reg.UpdateBindings(context.Background(), "2002", time.Now(), func([]*registrar.Binding) ([]*registrar.Binding, error) {
+		return nil, nil // the device unregistered
+	})
+	require.NoError(t, err)
+
+	caller := dialExtension(t, tt, "2002")
+	select {
+	case <-caller.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("call not refused")
+	}
+	require.EqualValues(t, q931.CauseSubscriberAbsent, caller.Cause())
+	tt.mu.Lock()
+	require.Empty(t, tt.dispatch, "not routed as a meeting")
+	tt.mu.Unlock()
+
+	// A number that never registered is still a meeting ID.
+	other := dialExtension(t, tt, "3003")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = other.Wait(ctx)
+	require.NoError(t, err)
+	tt.mu.Lock()
+	require.Len(t, tt.dispatch, 1)
+	tt.mu.Unlock()
 }

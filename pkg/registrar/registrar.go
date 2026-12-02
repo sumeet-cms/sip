@@ -495,7 +495,7 @@ func (r *Registrar) HandleRegister(ctx context.Context, req *sip.Request, tx sip
 
 	now := r.now()
 	var res RegisterResult
-	bindings, err := r.store.Update(ctx, rreq.AOR, now, func(cur []*Binding) ([]*Binding, error) {
+	bindings, err := r.updateBindings(ctx, rreq.AOR, now, func(cur []*Binding) ([]*Binding, error) {
 		res = applyRegister(cur, rreq, r.policy(), now)
 		if res.Status != statusOK {
 			return nil, errRejected{res}

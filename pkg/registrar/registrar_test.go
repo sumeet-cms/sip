@@ -620,3 +620,22 @@ func TestAliasUser(t *testing.T) {
 		assert.Equal(t, c.ours, ours, c.alias)
 	}
 }
+
+func TestKnownExtension(t *testing.T) {
+	rc := config.RegistrarConfig{Enabled: true, Domain: "example.com"}
+	require.NoError(t, rc.ApplyDefaultsForTest())
+	r, err := New(rc, "NE_test", "secret", NewMemStore(), logger.GetLogger())
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.False(t, r.IsKnownExtension(ctx, "1001"))
+
+	now := time.Now()
+	_, err = r.UpdateBindings(ctx, "1001", now, func([]*Binding) ([]*Binding, error) {
+		return []*Binding{{AOR: AOR("1001", "example.com"), Protocol: ProtocolH323, DeviceID: "ep1", ExpiresAt: now.Add(time.Hour), RegisteredAt: now}}, nil
+	})
+	require.NoError(t, err)
+	_, err = r.UpdateBindings(ctx, "1001", now, func([]*Binding) ([]*Binding, error) { return nil, nil })
+	require.NoError(t, err)
+	require.True(t, r.IsKnownExtension(ctx, "1001"), "remembered after its device is gone")
+	require.False(t, r.IsKnownExtension(ctx, "1002"))
+}

@@ -284,6 +284,29 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 		return
 	}
 	caller, registered := dir.CallerOf(ctx, s.Source.Addr(), s.CallIdentifier, s.EndpointID)
+	dest := s.Destination()
+	ours := true
+	if cm.registrar != nil {
+		// "52798953@crc.daakia.ai" dials extension 52798953.
+		dest, ours = cm.registrar.AliasUser(dest)
+	}
+	if ours && cm.isEchoTest(dest) {
+		// The echo test answers anyone, registered or not.
+		if !registered {
+			caller = unregisteredH323Caller(s)
+		}
+		log = log.WithValues("callerExtension", caller.Extension, "echoTest", true)
+		if err := c.Proceeding(); err != nil {
+			log.Infow("cannot answer H.323 Setup", "error", err.Error())
+			c.Reject(-1, q931.CauseTemporaryFailure)
+			return
+		}
+		h := cm.newH323Call(c, id, log, caller, dest, registered, nil)
+		if err := h.runEcho(ctx); err != nil {
+			log.Infow("H.323 echo test call failed", "error", err.Error())
+		}
+		return
+	}
 	if !registered {
 		if !cm.conf.Registrar.H323.AllowUnregisteredCalls {
 			log.Infow("H.323 call from an endpoint that is not registered, rejected")
@@ -293,12 +316,6 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 		// A direct call (no gatekeeper): it may reach meetings through the dispatch rules.
 		caller = unregisteredH323Caller(s)
 		log.Infow("H.323 call from an endpoint that is not registered", "caller", caller.Extension)
-	}
-	dest := s.Destination()
-	ours := true
-	if cm.registrar != nil {
-		// "52798953@crc.daakia.ai" dials extension 52798953.
-		dest, ours = cm.registrar.AliasUser(dest)
 	}
 	if d := cm.conf.DefaultCalledNumber; d != "" && h323DialsOnlyHost(dest, cm.registrar) {
 		// Only our host was dialed: route it as a call to the default number.
@@ -331,10 +348,24 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 			pbx = cm.newPBXCall(log, registrar.Caller{Extension: caller.Extension, DisplayName: name}, dest, all, func(b *registrar.Binding) bool {
 				return b.Protocol == registrar.ProtocolH323 && b.DeviceID == caller.EndpointID
 			}, string(id))
+		} else if cm.registrar != nil && cm.registrar.IsKnownExtension(ctx, dest) {
+			// An extension whose devices are all offline: not a meeting ID.
+			log.Infow("extension has no device registered", "extension", dest)
+			c.Reject(h225.RCCalledPartyNotReg, q931.CauseSubscriberAbsent)
+			return
 		}
 	}
 	log.Infow("processing H.323 call", "fastStart", len(s.FastStart), "h245Tunneling", s.Tunneling, "extensionCall", pbx != nil, "registered", registered)
 
+	h := cm.newH323Call(c, id, log, caller, dest, registered, pbx)
+	if err := h.run(ctx); err != nil {
+		log.Infow("H.323 call failed", "error", err.Error())
+	}
+}
+
+// newH323Call tracks an answered H.323 call.
+func (cm *callManager) newH323Call(c *call.Call, id LocalTag, log logger.Logger, caller H323Caller, dest string, registered bool, pbx *pbxCall) *h323Call {
+	s := c.Setup()
 	domain := ""
 	if cm.registrar != nil {
 		domain = cm.registrar.Domain()
@@ -362,9 +393,7 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	cm.cmu.Lock()
 	cm.h323Calls[id] = h
 	cm.cmu.Unlock()
-	if err := h.run(ctx); err != nil {
-		log.Infow("H.323 call failed", "error", err.Error())
-	}
+	return h
 }
 
 // h323DialsOnlyHost reports whether an H.323 destination names no number: empty, our domain
@@ -637,9 +666,6 @@ func (h *h323Call) setStatus(v CallStatus) {
 // call ended instead (rejected, or the caller hung up).
 func (h *h323Call) ringExtension(ctx context.Context, timeout time.Duration) (bool, error) {
 	p := h.pbx
-	if err := h.c.Alerting(); err != nil {
-		h.log.Debugw("cannot send Alerting", "error", err.Error())
-	}
 	p.ring(ctx, func() {
 		h.close(EndCall{
 			Status: CallHangup,
@@ -650,33 +676,43 @@ func (h *h323Call) ringExtension(ctx context.Context, timeout time.Duration) (bo
 	h.log.Infow("ringing extension")
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case <-p.answered:
-		return true, nil
-	case status := <-p.failed:
-		h.log.Infow("extension call not answered", "status", int(status))
-		h.reject(-1, causeForStatus(status), stats.ClientError(fmt.Sprintf("callee-%d", status)))
-		return false, nil
-	case <-h.c.Done():
-		p.cancel()
-		h.close(EndCall{Status: CallHangup, Term: stats.ClientError("hangup"), Reason: livekit.DisconnectReason_CLIENT_INITIATED})
-		return false, nil
-	case <-ctx.Done():
-		p.cancel()
-		h.reject(-1, q931.CauseNoAnswer, stats.ClientError("max-duration"))
-		return false, nil
-	case <-h.lkRoom.Closed():
-		p.cancel()
-		h.reject(-1, q931.CauseTemporaryFailure, terminationFromRoomDisconnect(h.lkRoom.ClosedReason()))
-		return false, errors.New("room closed")
-	case end := <-h.endCall:
-		p.cancel()
-		h.close(end)
-		return false, nil
-	case <-timer.C:
-		p.cancel()
-		h.reject(-1, q931.CauseNoAnswer, stats.ClientError("no-answer"))
-		return false, nil
+	ringing := p.ringing
+	for {
+		select {
+		case <-ringing:
+			// Ringback once a callee device really rings.
+			ringing = nil
+			if err := h.c.Alerting(); err != nil {
+				h.log.Debugw("cannot send Alerting", "error", err.Error())
+			}
+			continue
+		case <-p.answered:
+			return true, nil
+		case status := <-p.failed:
+			h.log.Infow("extension call not answered", "status", int(status))
+			h.reject(-1, causeForStatus(status), stats.ClientError(fmt.Sprintf("callee-%d", status)))
+			return false, nil
+		case <-h.c.Done():
+			p.cancel()
+			h.close(EndCall{Status: CallHangup, Term: stats.ClientError("hangup"), Reason: livekit.DisconnectReason_CLIENT_INITIATED})
+			return false, nil
+		case <-ctx.Done():
+			p.cancel()
+			h.reject(-1, q931.CauseNoAnswer, stats.ClientError("max-duration"))
+			return false, nil
+		case <-h.lkRoom.Closed():
+			p.cancel()
+			h.reject(-1, q931.CauseTemporaryFailure, terminationFromRoomDisconnect(h.lkRoom.ClosedReason()))
+			return false, errors.New("room closed")
+		case end := <-h.endCall:
+			p.cancel()
+			h.close(end)
+			return false, nil
+		case <-timer.C:
+			p.cancel()
+			h.reject(-1, q931.CauseNoAnswer, stats.ClientError("no-answer"))
+			return false, nil
+		}
 	}
 }
 

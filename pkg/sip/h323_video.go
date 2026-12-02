@@ -110,25 +110,35 @@ type h323Video interface {
 // SIP video is: published, and room video sent back forwarded or composed. Video problems never
 // end the call. Run it once the call's audio is connected to the room.
 func h323StartVideo(ctx context.Context, log logger.Logger, media MediaPort, room RoomInterface, cv *callVideo, c h323Video) {
-	dv, ok := media.(DirectVideoPort)
-	if !ok {
+	if !h323NegotiateVideo(ctx, log, media, c) {
 		return
 	}
+	cv.connect(log, media, room, c.RequestVideoFastUpdate)
+}
+
+// h323NegotiateVideo waits for the call's video to be negotiated and starts the media port's
+// video stream, with H.245 fast update requests from the endpoint taken as keyframe requests.
+// It returns false when the call has no video.
+func h323NegotiateVideo(ctx context.Context, log logger.Logger, media MediaPort, c h323Video) bool {
+	dv, ok := media.(DirectVideoPort)
+	if !ok {
+		return false
+	}
 	if _, _, ok := dv.DirectVideo(); !ok {
-		return
+		return false
 	}
 	vm := c.Video(ctx, call.DefaultVideoGrace)
 	if ctx.Err() != nil {
-		return // the call ended
+		return false // the call ended
 	}
 	conf := h323VideoConfig(vm)
 	if conf == nil {
 		log.Infow("H.323 call without video")
-		return
+		return false
 	}
 	if err := dv.ConfigureDirectVideo(conf); err != nil {
 		log.Warnw("cannot start H.323 video, continuing audio-only", err)
-		return
+		return false
 	}
 	log.Infow("H.323 video",
 		"sends", vm.Sends, "receives", vm.Receives,
@@ -139,5 +149,5 @@ func h323StartVideo(ctx context.Context, log logger.Logger, media MediaPort, roo
 			v.KeyframeRequested()
 		}
 	})
-	cv.connect(log, media, room, c.RequestVideoFastUpdate)
+	return true
 }

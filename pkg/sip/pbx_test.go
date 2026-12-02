@@ -139,3 +139,19 @@ func TestApplyInviteResponseKeepsPinnedDestination(t *testing.T) {
 	applyInviteResponse(req, res("192.168.1.21"), "")
 	assert.Equal(t, "192.168.1.21:5060", req.Destination(), "without a pinned address the Contact is used, as before")
 }
+
+func TestPBXLegRingingOnce(t *testing.T) {
+	p := &pbxCall{ringing: make(chan struct{})}
+	select {
+	case <-p.ringing:
+		t.Fatal("ringing before any leg rings")
+	default:
+	}
+	p.legRinging()
+	p.legRinging() // a second device ringing does not panic
+	select {
+	case <-p.ringing:
+	default:
+		t.Fatal("not ringing")
+	}
+}

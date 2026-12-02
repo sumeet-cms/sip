@@ -31,7 +31,35 @@ func (r *Registrar) Now() time.Time { return r.now() }
 // UpdateBindings atomically replaces an extension's bindings with what fn returns, given the
 // current live ones (see Store.Update).
 func (r *Registrar) UpdateBindings(ctx context.Context, ext string, now time.Time, fn func(cur []*Binding) ([]*Binding, error)) ([]*Binding, error) {
-	return r.store.Update(ctx, AOR(ext, r.conf.Domain), now, fn)
+	return r.updateBindings(ctx, AOR(ext, r.conf.Domain), now, fn)
+}
+
+// updateBindings updates an AOR's bindings, and remembers the extension while it has any.
+func (r *Registrar) updateBindings(ctx context.Context, aor string, now time.Time, fn func(cur []*Binding) ([]*Binding, error)) ([]*Binding, error) {
+	bs, err := r.store.Update(ctx, aor, now, fn)
+	if err == nil && len(bs) > 0 {
+		if ks, ok := r.store.(KnownStore); ok && r.conf.KnownExtensionTTL > 0 {
+			if err := ks.MarkKnown(ctx, aor, r.conf.KnownExtensionTTL); err != nil {
+				r.log.Warnw("cannot remember extension", err, "aor", aor)
+			}
+		}
+	}
+	return bs, err
+}
+
+// IsKnownExtension reports whether an extension registered a device within
+// registrar.known_extension_ttl, even if none is registered now.
+func (r *Registrar) IsKnownExtension(ctx context.Context, ext string) bool {
+	ks, ok := r.store.(KnownStore)
+	if !ok || ext == "" {
+		return false
+	}
+	known, err := ks.Known(ctx, AOR(ext, r.conf.Domain))
+	if err != nil {
+		r.log.Warnw("cannot look up known extension", err, "extension", ext)
+		return false
+	}
+	return known
 }
 
 // LookupAccount looks an account up with the configured Authenticator, within its timeout.

@@ -95,6 +95,7 @@ const (
 	CauseNormalClearing      = 16
 	CauseUserBusy            = 17
 	CauseNoAnswer            = 19
+	CauseSubscriberAbsent    = 20
 	CauseCallRejected        = 21
 	CauseNoRouteToDest       = 3
 	CauseUnallocatedNumber   = 1

@@ -51,6 +51,8 @@ type h323DialParams struct {
 	RingingTimeout  time.Duration
 	MaxCallDuration time.Duration
 	ProjectID       string
+	// OnRinging, when set, is called once the endpoint alerts (an extension call leg).
+	OnRinging func()
 }
 
 // h323OutboundCall is a call to an H.323 endpoint, in a room.
@@ -236,6 +238,9 @@ func (h *h323OutboundCall) Dial(ctx context.Context) error {
 			alerting = nil
 			h.log.Infow("H.323 endpoint ringing")
 			h.setStatus(CallRinging)
+			if h.p.OnRinging != nil {
+				h.p.OnRinging()
+			}
 			h.state.Update(func(info *livekit.SIPCallInfo) { info.CallStatus = livekit.SIPCallStatus_SCS_CALL_INCOMING })
 		case <-c.Connected():
 			answered = true
@@ -468,6 +473,7 @@ func (p *pbxCall) dialH323(ctx context.Context, leg *pbxLeg) {
 		RingingTimeout:  p.cm.registrar.Config().RingingTimeout,
 		MaxCallDuration: p.maxCallDur,
 		ProjectID:       p.projectID,
+		OnRinging:       p.legRinging,
 	})
 	if err == nil {
 		p.mu.Lock()

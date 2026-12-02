@@ -586,6 +586,20 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		}
 	}
 
+	if callInfo.To != nil && cm.isEchoTest(callInfo.To.User) {
+		// The echo test answers anyone: no trunk, no registration, no room.
+		log = log.WithValues("echoTest", true)
+		cc.log = log
+		state = cm.newState(AuthInfo{Result: AuthAccept}, cc)
+		state.Flush()
+		cm.getCallInfo(cc.ID()).countInvite(log, req)
+		call = cm.newInboundCall(ctx, tid, log, cmon, cc, callInfo, state, nil)
+		call.echo = true
+		cc.SetCall(call)
+		call.joinDur = joinDur
+		return call.handleInvite(call.ctx, req, "", cm.conf)
+	}
+
 	// A call from an endpoint registered here: authenticate it as that endpoint, then route it.
 	// To a registered extension it rings that extension through a LiveKit room; anything else
 	// (a meeting) takes the usual trunk and dispatch rule path below.
@@ -608,6 +622,12 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 				pbx = cm.newPBXCall(log, caller, callee, all, func(b *registrar.Binding) bool {
 					return b.IsSIP() && b.Received == src
 				}, string(cc.ID()))
+			} else if cm.registrar.IsKnownExtension(ctx, callee) {
+				// An extension whose devices are all offline: not a meeting ID.
+				log.Infow("extension has no device registered", "extension", callee)
+				rejectInvite(stats.ClientError("extension-offline"))
+				cc.RespondAndDrop(sip.StatusTemporarilyUnavailable, "Extension not registered")
+				return psrpc.NewErrorf(psrpc.Unavailable, "extension %s is offline", callee)
 			}
 		}
 	}
@@ -963,6 +983,7 @@ type inboundCall struct {
 	endCall           chan EndCall    // buffered
 	lkRoom            RoomInterface   // LiveKit room; only active after correct pin is entered
 	pbx               *pbxCall        // set for an extension call between registered endpoints
+	echo              bool            // a call to the echo test number: answered without a room
 	callDur           func() time.Duration
 	joinDur           func() time.Duration
 	done              atomic.Bool
@@ -1087,15 +1108,17 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.call.SipCallId = h.Value()
 	}
 
-	if c.cc.StartRinging() {
-		c.sigTs.RingingTime = time.Now()
-		c.state.EmitSignalingEvent(inviteResponseEvent(EventRingingSent, c.sigTs.RingingTime, int(sip.StatusRinging), c.cc.InviteCSeq()))
+	if c.pbx == nil {
+		// An extension call rings once the callee's devices do (waitAnswer).
+		c.startRinging()
 	}
 	// Send initial request. In the best case scenario, we will immediately get a room name to join.
 	// Otherwise, we could even learn that this number is not allowed and reject the call, or ask for pin if required.
 	tdisp := c.mon.StageDurTimer("eval-dispatch")
 	var disp CallDispatch
-	if c.pbx != nil {
+	if c.echo {
+		disp = c.echoDispatch()
+	} else if c.pbx != nil {
 		// An extension call between registered endpoints: dispatched here, not by LiveKit.
 		var err error
 		if disp, err = c.pbx.dispatch(); err != nil {
@@ -1263,6 +1286,10 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.mon.SDPSize(len(sdpBody), false, false)
 	}
 
+	if c.echo {
+		return c.runEcho(ctx, disp, sdpBody, mconf.MediaTimeout, expectingLateAnswer, conf)
+	}
+
 	ok := false
 	if pinPrompt {
 		if ok, ackTimeout, err = c.acceptCallAndWaitForMedia(ctx, disp, sdpBody, mconf.MediaTimeout, expectingLateAnswer); !ok {
@@ -1372,6 +1399,14 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	return c.waitForCallEnd(ctx, ackReceived, ackTimeout, mconf.MediaTimeout)
 }
 
+// startRinging sends 180 Ringing to the caller, once.
+func (c *inboundCall) startRinging() {
+	if c.cc.StartRinging() {
+		c.sigTs.RingingTime = time.Now()
+		c.state.EmitSignalingEvent(inviteResponseEvent(EventRingingSent, c.sigTs.RingingTime, int(sip.StatusRinging), c.cc.InviteCSeq()))
+	}
+}
+
 func (c *inboundCall) acceptCall(ctx context.Context, disp CallDispatch, sdpData []byte, waitForAck bool) error {
 	headers := disp.Headers
 	c.attrsToHdr = disp.AttributesToHeaders
@@ -1403,6 +1438,10 @@ func (c *inboundCall) acceptCall(ctx context.Context, disp CallDispatch, sdpData
 
 func (c *inboundCall) waitForMedia(ctx context.Context, mediaTimeout time.Duration) (bool, error) {
 	c.media.SetTimeout(c.cm.conf.MediaTimeoutInitial, mediaTimeout) // Only enable media timeout once we send back SDP.
+	if c.echo {
+		// No room: the echo test sends the caller's own media back.
+		return c.waitMedia(ctx)
+	}
 	// Attach room outputs
 	if old := c.lkRoom.WriteOutboundAudioTo(c.media.GetOutboundAudioWriter()); old != nil {
 		c.log().Warnw("room has unexpected outbound audio writer", nil)

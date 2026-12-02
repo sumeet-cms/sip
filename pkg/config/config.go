@@ -143,6 +143,9 @@ type Config struct {
 	// the dispatch rules for that number apply, e.g. a shared dial-in number that asks for the
 	// meeting ID. Empty: such calls keep an empty number.
 	DefaultCalledNumber string `yaml:"default_called_number"`
+	// EchoTest is a number anyone can dial (SIP or H.323, registered or not) to test their
+	// connectivity: their audio and video are sent back to them.
+	EchoTest EchoTestConfig `yaml:"echo_test"`
 	// DisableRejectedInviteCache turns off the per-server cache that replays
 	// a final INVITE rejection (keyed by Call-ID + From-tag) for retries
 	// reusing the same identifiers.
@@ -213,6 +216,41 @@ type VideoCompositeConfig struct {
 	MaxTiles int `yaml:"max_tiles"`
 }
 
+// EchoTestConfig configures the echo test number.
+type EchoTestConfig struct {
+	// Number is the number to dial, e.g. "99999@<our host>". Default "99999"; "off" disables it.
+	Number string `yaml:"number"`
+	// Delay is how long after the caller their audio and video come back. Default 1s.
+	Delay time.Duration `yaml:"delay"`
+	// MaxDuration ends an echo test call. Default 2m.
+	MaxDuration time.Duration `yaml:"max_duration"`
+	// MaxCalls is the most echo test calls at once on this node; more are answered busy. Default 10.
+	MaxCalls int `yaml:"max_calls"`
+}
+
+// EchoTestOff disables the echo test number.
+const EchoTestOff = "off"
+
+func (e *EchoTestConfig) applyDefaults() {
+	if e.Number == "" {
+		e.Number = "99999"
+	}
+	if e.Delay <= 0 {
+		e.Delay = time.Second
+	}
+	if e.MaxDuration <= 0 {
+		e.MaxDuration = 2 * time.Minute
+	}
+	if e.MaxCalls <= 0 {
+		e.MaxCalls = 10
+	}
+}
+
+// Enabled reports whether the echo test number answers.
+func (e *EchoTestConfig) Enabled() bool {
+	return e.Number != "" && e.Number != EchoTestOff
+}
+
 // RegistrarConfig configures the SIP registrar.
 type RegistrarConfig struct {
 	Enabled bool `yaml:"enabled"`
@@ -228,6 +266,10 @@ type RegistrarConfig struct {
 	// refreshes often enough to keep its NAT binding open. Default 120.
 	NATMaxExpires int `yaml:"nat_max_expires"`
 	MaxContacts   int `yaml:"max_contacts"` // per AOR, default 5
+	// KnownExtensionTTL is how long an extension is remembered after its last registration.
+	// Calling a remembered extension with no device online answers 480 Temporarily Unavailable,
+	// instead of routing the number as a meeting ID. Default 720h (30 days).
+	KnownExtensionTTL time.Duration `yaml:"known_extension_ttl"`
 
 	// RoomPrefix names the room of an extension call: prefix + caller extension. Default "ext-".
 	RoomPrefix     string        `yaml:"room_prefix"`
@@ -342,6 +384,7 @@ func (r *RegistrarConfig) applyDefaults() error {
 	}
 	defDur(&r.RingingTimeout, 45*time.Second)
 	defDur(&r.NonceTTL, 5*time.Minute)
+	defDur(&r.KnownExtensionTTL, 720*time.Hour)
 	switch r.Auth.Mode {
 	case "":
 		r.Auth.Mode = RegistrarAuthAcceptAll
@@ -463,6 +506,7 @@ func (c *Config) Init() error {
 		return fmt.Errorf("media_use_external_ip and media_nat_1_to_1_ip can not both be set")
 	}
 
+	c.EchoTest.applyDefaults()
 	if err := c.Registrar.applyDefaults(); err != nil {
 		return err
 	}

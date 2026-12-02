@@ -162,8 +162,9 @@ func (s *redisStore) Update(ctx context.Context, aor string, now time.Time, fn f
 
 // memStore is an in-memory Store for tests and single-process use.
 type memStore struct {
-	mu   sync.Mutex
-	aors map[string][]*Binding
+	mu    sync.Mutex
+	aors  map[string][]*Binding
+	known map[string]time.Time // AOR -> when it is forgotten
 }
 
 // NewMemStore returns an in-memory Store.
@@ -203,4 +204,41 @@ func (s *memStore) Update(_ context.Context, aor string, now time.Time, fn func(
 	}
 	s.aors[aor] = cloneBindings(next, now)
 	return cloneBindings(next, now), nil
+}
+
+// KnownStore remembers which extensions have registered, after their bindings expire, so a
+// call to one that is offline can be told apart from a call to a number that is no extension.
+type KnownStore interface {
+	// MarkKnown remembers an AOR for ttl.
+	MarkKnown(ctx context.Context, aor string, ttl time.Duration) error
+	// Known reports whether an AOR registered within its ttl.
+	Known(ctx context.Context, aor string) (bool, error)
+}
+
+func knownKey(aor string) string { return "sipreg:known:" + aor }
+
+func (s *redisStore) MarkKnown(ctx context.Context, aor string, ttl time.Duration) error {
+	return s.rc.Set(ctx, knownKey(aor), "1", ttl).Err()
+}
+
+func (s *redisStore) Known(ctx context.Context, aor string) (bool, error) {
+	n, err := s.rc.Exists(ctx, knownKey(aor)).Result()
+	return n > 0, err
+}
+
+func (s *memStore) MarkKnown(_ context.Context, aor string, ttl time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.known == nil {
+		s.known = make(map[string]time.Time)
+	}
+	s.known[aor] = time.Now().Add(ttl)
+	return nil
+}
+
+func (s *memStore) Known(_ context.Context, aor string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.known[aor]
+	return ok && time.Now().Before(exp), nil
 }

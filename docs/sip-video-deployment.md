@@ -603,7 +603,8 @@ WebRTC users can join it.
 - **Extension to extension:** when registered `1001` dials `1002`:
   1. The INVITE is challenged (407) and authenticated as `1001`. The authenticated user is the caller ID; the
      From header is not trusted.
-  2. `1001` joins the room `ext-1001` (`room_prefix` + the caller's extension) and hears ringing.
+  2. `1001` joins the room `ext-1001` (`room_prefix` + the caller's extension). It gets 100 Trying (H.323:
+     Call Proceeding) at once, and 180 Ringing (H.323: Alerting) only once one of `1002`'s devices actually rings.
   3. Every registered device of `1002` is dialed into the same room at once. The first to answer wins and the
      others are cancelled.
   4. `1001` gets 200 OK only when `1002` answers. If every device fails, `1001` gets 486 Busy Here (any device
@@ -619,7 +620,10 @@ WebRTC users can join it.
 - **Numbering:** extension numbers and meeting-room IDs are one number space, unique across SIP endpoints,
   H.323 endpoints and rooms. Every call from a registered endpoint (SIP or H.323) or a room is routed the same
   way: a number with registered devices rings them; anything else is a meeting, routed by the dispatch rules.
-  An extension with no device registered is therefore treated as a meeting ID, which no rule matches.
+- **Offline extensions:** an extension that registered a device within `known_extension_ttl` (default 30 days)
+  but has none registered now answers **480 Temporarily Unavailable** (H.323: Release Complete, cause 20
+  "subscriber absent"), instead of being routed as a meeting ID. A number that never registered is still a
+  meeting ID.
 - **Calls from elsewhere:** calls whose From host is not the registrar's domain or one of its aliases are not
   affected: they take the trunk and dispatch path as before.
 
@@ -635,6 +639,7 @@ registrar:
   max_expires: 3600
   nat_max_expires: 120             # cap when the source address differs from the Contact
   max_contacts: 5                  # devices per extension; the oldest is dropped
+  known_extension_ttl: 720h        # how long an extension is remembered for 480 while offline
   room_prefix: "ext-"
   ringing_timeout: 45s             # how long the callee's devices ring
   auth:
@@ -652,11 +657,14 @@ shows usernames on the wire.
 - **`accept_all`** (default): every REGISTER is challenged (401) and every call from an endpoint (407), and
   any credentials are accepted. The username becomes the extension. **Anyone can register any extension**:
   use it only for testing, or behind a firewall.
-- **`http`** (planned): the registrar will ask an account service. The interface and its JSON contract are in
+- **`http`** (planned, **not implemented yet**: with `mode: http` every registration is refused, SIP with 503
+  and H.323 with RRJ): the registrar will ask an account service. The same service will authenticate SIP
+  (`method` REGISTER/INVITE) and H.323 (`method` RRQ) endpoints. The interface and its JSON contract are in
   `pkg/registrar/auth.go`:
   - Request: `{"username", "realm", "device_id", "source_ip", "user_agent", "method"}`.
   - Response: `{"allowed", "extension", "display_name", "ha1_md5", "ha1_sha256"}`, or `"password"`.
-  - HA1 values let the service keep passwords out of the SIP nodes.
+  - HA1 values let the service keep passwords out of the SIP nodes. H.323 accounts need `"password"`: H.235
+    tokens are keyed with the password itself.
 - Digest offers MD5, then SHA-256 (RFC 8760), with `qop=auth`. Nonces are signed with a key derived from
   `api_secret`, so any node can check them. Expired nonces get `stale=true`, and replayed nonce counts are
   refused.
@@ -700,8 +708,9 @@ Losing them is harmless: endpoints register again within one registration period
 - **RFC 5626 outbound is not offered:** we don't answer CRLF keepalives, so endpoints are not told to use
   outbound flows; they keep their NAT binding alive by re-registering.
 - **Not included:** call waiting, voicemail, presence/BLF (SUBSCRIBE), transfers between extensions.
-- **Offline extensions:** with `accept_all`, an extension nobody has registered cannot be told apart from a
-  meeting ID, so calling it falls through to dispatch rules.
+- **Offline extensions:** an extension is known only once a device has registered it (12.1). With
+  `accept_all` there is no account list, so an extension that never registered cannot be told apart from a
+  meeting ID, and calling it falls through to dispatch rules.
 
 ### 12.7 H.323 gatekeeper
 
@@ -964,6 +973,26 @@ How it is negotiated (H.245, next to audio, never delaying or failing it):
   grid encoder as keyframe requests.
 - **Bit rate:** a `flowControlCommand` from the endpoint lowers the bit rate the composed picture is encoded at,
   when it comes before video starts.
+
+### 12.11 Echo test (connectivity check)
+
+Anyone can dial **`99999@<our host>`** to check their connectivity: SIP or H.323, registered or not, with no
+trunk or dispatch rule needed. Dialing it from an H.323 endpoint works even with `allow_unregistered_calls` off.
+
+- The call is answered without a room. A short beep plays, then the caller's own audio comes back after
+  `echo_test.delay`. Their own video comes back too, if the call has two-way video (`video.enabled`).
+- The call ends after `echo_test.max_duration`. Calls beyond `echo_test.max_calls` on a node get 486 Busy Here
+  (H.323: cause 17, user busy).
+- No audio back means media doesn't reach the caller: check the RTP ports and NAT (section 5). A beep with no
+  echo means the caller's media doesn't reach us.
+
+```yaml
+echo_test:
+  number: "99999"        # "off" disables it
+  delay: 1s
+  max_duration: 2m
+  max_calls: 10          # per node
+```
 - **Ports:** each call uses two more ports from the RTP range (RTP, and RTCP on the next port), with symmetric
   RTP for endpoints behind NAT. Nothing else to open.
 

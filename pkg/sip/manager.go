@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/frostbyte73/core"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -90,6 +91,7 @@ type callManager struct {
 	h323Outbound       map[LocalTag]*h323OutboundCall
 	h323               *h323Env // set once H.323 calls are served
 	activeCalls        map[LocalTag]*outboundCall
+	echoCalls          atomic.Int32 // echo test calls in progress
 	provisionalInvites *expirable.LRU[[2]string, LocalTag]
 	rejectedInvites    *expirable.LRU[[2]string, rejectedInviteResponse]
 

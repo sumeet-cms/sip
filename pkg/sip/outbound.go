@@ -72,7 +72,9 @@ type sipOutboundConfig struct {
 }
 
 type outboundCall struct {
-	video     callVideo // connects negotiated video to the room
+	video callVideo // connects negotiated video to the room
+	// onRinging, when set, is called once the callee rings (an extension call leg).
+	onRinging func()
 	cm        *callManager
 	tid       traceid.ID
 	logPtr    atomic.Pointer[logger.Logger]
@@ -862,6 +864,9 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 			ringing = true
 			c.sigTs.RingingTime = time.Now()
 			c.setStatus(CallRinging)
+			if c.onRinging != nil {
+				c.onRinging()
+			}
 		}
 		c.setExtraAttrs(nil, 0, nil, hdrs)
 	})
