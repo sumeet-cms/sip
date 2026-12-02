@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"github.com/livekit/protocol/rpc"
 	"testing"
 	"time"
 
@@ -154,4 +155,29 @@ func TestPBXLegRingingOnce(t *testing.T) {
 	default:
 		t.Fatal("not ringing")
 	}
+}
+
+// A room calls an extension with two devices: each rings as "<requested identity>_<n>", and the
+// room's attributes ride on both, so the room can follow and hang up every device of its call.
+func TestPBXRoomCallLegIdentities(t *testing.T) {
+	cm := newPBXTestManager(t)
+	desk := &registrar.Binding{Contact: "sip:1001@10.0.0.1"}
+	poly := &registrar.Binding{Contact: "h323:1001", DisplayName: "Poly"}
+	req := &rpc.InternalCreateSIPParticipantRequest{
+		RoomName:              "dk_room",
+		ParticipantIdentity:   "sipout_abc",
+		ParticipantName:       "Extension 1001",
+		ParticipantAttributes: map[string]string{"daakia.dial_out": "1"},
+	}
+	p := cm.newPBXRoomCall(logger.GetLogger(), req, registrar.Caller{Extension: "daakia"}, "1001", []*registrar.Binding{desk, poly})
+	id1, name, attrs := p.legParticipant(desk, "SCL_1")
+	id2, _, _ := p.legParticipant(poly, "SCL_2")
+	assert.Equal(t, "sipout_abc_1", id1)
+	assert.Equal(t, "sipout_abc_2", id2)
+	assert.Equal(t, "Extension 1001", name)
+	assert.Equal(t, "1", attrs["daakia.dial_out"])
+
+	one := cm.newPBXRoomCall(logger.GetLogger(), req, registrar.Caller{Extension: "daakia"}, "1001", []*registrar.Binding{desk})
+	id, _, _ := one.legParticipant(desk, "SCL_3")
+	assert.Equal(t, "sipout_abc", id, "one device: the requested identity as is")
 }

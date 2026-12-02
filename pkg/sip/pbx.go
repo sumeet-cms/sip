@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -261,10 +262,20 @@ func (p *pbxCall) legParticipant(b *registrar.Binding, sipCallID string) (string
 	if b.DisplayName != "" {
 		name = b.DisplayName + " (" + p.callee + ")"
 	}
-	if p.fromRoom {
-		if p.identity != "" && len(p.bindings) == 1 {
-			identity = p.identity
+	if p.fromRoom && p.identity != "" {
+		// One device takes the identity the room asked for. With several, each rings as
+		// "<identity>_<n>", so the room can still tell (and hang up) every device of its call.
+		identity = p.identity
+		if len(p.bindings) > 1 {
+			for i, pb := range p.bindings {
+				if pb == b {
+					identity = p.identity + "_" + strconv.Itoa(i+1)
+					break
+				}
+			}
 		}
+	}
+	if p.fromRoom {
 		if p.name != "" {
 			name = p.name
 		}
