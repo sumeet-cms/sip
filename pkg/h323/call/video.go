@@ -250,10 +250,7 @@ func (s *h245Session) videoMedia() *VideoMedia {
 	if peer, ok := s.remoteH264Locked(); ok {
 		m.PeerReceive = peer
 	}
-	m.MaxBitRate = v.ourSent.MaxBitRate
-	if v.flowLimit > 0 && (m.MaxBitRate == 0 || v.flowLimit < m.MaxBitRate) {
-		m.MaxBitRate = v.flowLimit
-	}
+	m.MaxBitRate = s.sendBitRateLocked()
 	if m.Sends {
 		m.Remote, m.RemoteRTCP = v.ourAck.MediaChannel, v.ourAck.MediaControlChannel
 	}
@@ -275,6 +272,26 @@ func (s *h245Session) videoMedia() *VideoMedia {
 		}
 	}
 	return m
+}
+
+// sendBitRateLocked is the most we may send in bit/s (0: no limit): our cap, within the remote's
+// latest capabilities and its flow control. Not what our channel was opened with: a Poly sends a
+// provisional capability set at 64 kbit/s, then its real one (2112 kbit/s) and a flow control
+// command (2048 kbit/s) once our channel is open on the first.
+// REQUIRES: s.mu held.
+func (s *h245Session) sendBitRateLocked() int {
+	v := &s.video
+	rate := v.ourSent.MaxBitRate
+	if s.local != nil && s.local.Video != nil {
+		rate = s.local.Video.Send.MaxBitRate
+		if peer, ok := s.remoteH264Locked(); ok && peer.MaxBitRate > 0 && (rate == 0 || peer.MaxBitRate < rate) {
+			rate = peer.MaxBitRate
+		}
+	}
+	if v.flowLimit > 0 && (rate == 0 || v.flowLimit < rate) {
+		rate = v.flowLimit
+	}
+	return rate
 }
 
 // fastUpdate is the command asking the remote for a full picture on its channel, or nil.
