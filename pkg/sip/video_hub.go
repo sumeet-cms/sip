@@ -620,6 +620,9 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		}
 	}()
 	pli() // the decoder starts at a keyframe
+	done := make(chan struct{})
+	defer close(done)
+	go h.askUntilDecoding(in, pli, done)
 
 	buf := make([]byte, videoMaxPacket)
 	var (
@@ -649,6 +652,26 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		}
 		lastSeq, haveSeq = pkt.SequenceNumber, true
 		_ = in.WriteRTP(&pkt)
+	}
+}
+
+// askUntilDecoding repeats a new feed's keyframe request every hubKeyframeInterval until the
+// input decodes a picture. One request is not enough: it can be lost, throttled on the way
+// (SFU, bridge) or ignored, and the publisher's next periodic keyframe may be half a minute away
+// (Webex: 20-35s), leaving its tile black that long when a share stops and it is re-subscribed.
+func (h *videoHub) askUntilDecoding(in videomix.Input, pli func(), done <-chan struct{}) {
+	t := time.NewTicker(hubKeyframeInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			if in.Decoding() {
+				return
+			}
+			pli()
+		}
 	}
 }
 

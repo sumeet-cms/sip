@@ -590,6 +590,8 @@ func (m *gstMixer) guardTimestamps(id string, pad *gst.Pad) {
 	})
 }
 
+func (in *gstInput) Decoding() bool { return in.frames.Load() > 0 }
+
 func (in *gstInput) WriteRTP(p *rtp.Packet) error {
 	in.mu.Lock()
 	n := p.MarshalSize()

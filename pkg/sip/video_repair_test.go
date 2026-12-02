@@ -41,6 +41,8 @@ func (m *fakeRepairMixer) WriteRTP(p *rtp.Packet) error {
 	return nil
 }
 
+func (m *fakeRepairMixer) Decoding() bool { return len(m.in) > 0 }
+
 func (m *fakeRepairMixer) AddOutput(spec videomix.OutputSpec, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, error) {
 	m.view, m.onPacket = view, onPacket
 	return &fakeRepairOutput{m: m, spec: spec}, nil
