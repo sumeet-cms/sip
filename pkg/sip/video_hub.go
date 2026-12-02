@@ -139,6 +139,7 @@ type hubTrack struct {
 	lastKF     time.Time
 	firstPkt   time.Time // when the current feed got its first packet; zero while not fed
 	pli        func()    // asks the publisher for a keyframe; set while the track is fed
+	resume     func()    // asks for keyframes until a new picture decodes; set while the track is fed
 	feedGen    int       // counts feeds, so a stale feed does not remove its successor's input
 }
 
@@ -386,12 +387,12 @@ func (h *videoHub) trackMuted(sid string, muted bool) {
 		return
 	}
 	t.muted = muted
-	pli, owner := t.pli, t.owner
+	resume, owner := t.resume, t.owner
 	h.mu.Unlock()
 	h.mixer.SetInputVisible(sid, !muted)
 	h.cameraChanged(owner)
-	if !muted && pli != nil {
-		pli() // the decoder resumes at a keyframe
+	if !muted && resume != nil {
+		resume() // the decoder resumes at a keyframe
 	}
 	h.refresh()
 }
@@ -592,10 +593,19 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		h.mu.Unlock()
 		rp.WritePLI(ssrc)
 	}
+	done := make(chan struct{})
+	defer close(done)
+	// resume asks for keyframes until the input decodes a picture newer than the ones it has.
+	resume := func() {
+		base := in.Frames()
+		pli()
+		go h.askUntilDecoded(sid, in, base, pli, done)
+	}
 	h.mu.Lock()
 	muted, gen := false, 0
 	if t := h.tracks[sid]; t != nil {
 		t.pli = pli
+		t.resume = resume
 		muted = t.muted
 		t.feedGen++
 		gen = t.feedGen
@@ -612,6 +622,7 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		current := t != nil && t.feedGen == gen
 		if current {
 			t.pli = nil
+			t.resume = nil
 			t.firstPkt = time.Time{}
 		}
 		h.mu.Unlock()
@@ -619,10 +630,7 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 			h.mixer.RemoveInput(sid)
 		}
 	}()
-	pli() // the decoder starts at a keyframe
-	done := make(chan struct{})
-	defer close(done)
-	go h.askUntilDecoding(in, pli, done)
+	resume() // the decoder starts at a keyframe
 
 	buf := make([]byte, videoMaxPacket)
 	var (
@@ -655,11 +663,13 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 	}
 }
 
-// askUntilDecoding repeats a new feed's keyframe request every hubKeyframeInterval until the
-// input decodes a picture. One request is not enough: it can be lost, throttled on the way
-// (SFU, bridge) or ignored, and the publisher's next periodic keyframe may be half a minute away
-// (Webex: 20-35s), leaving its tile black that long when a share stops and it is re-subscribed.
-func (h *videoHub) askUntilDecoding(in videomix.Input, pli func(), done <-chan struct{}) {
+// askUntilDecoded repeats a keyframe request every hubKeyframeInterval until the input decodes
+// a picture after its first base ones: when a feed starts (base 0) or a camera is turned back on.
+// One request is not enough: it can be lost, throttled on the way (SFU, bridge) or ignored, and
+// the publisher's next periodic keyframe may be half a minute away (Webex: 20-35s), leaving its
+// tile black, or frozen on the old picture, that long. It stops when the feed ends or the track
+// is muted again.
+func (h *videoHub) askUntilDecoded(sid string, in videomix.Input, base uint64, pli func(), done <-chan struct{}) {
 	t := time.NewTicker(hubKeyframeInterval)
 	defer t.Stop()
 	for {
@@ -667,7 +677,14 @@ func (h *videoHub) askUntilDecoding(in videomix.Input, pli func(), done <-chan s
 		case <-done:
 			return
 		case <-t.C:
-			if in.Decoding() {
+			if in.Frames() > base {
+				return
+			}
+			h.mu.Lock()
+			tr := h.tracks[sid]
+			muted := tr == nil || tr.muted
+			h.mu.Unlock()
+			if muted {
 				return
 			}
 			pli()

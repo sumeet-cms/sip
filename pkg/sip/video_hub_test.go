@@ -356,7 +356,7 @@ func TestVideoHubTrackMuted(t *testing.T) {
 	h.participantJoined("alice", "Alice", true)
 	pub := camera("TR_cam")
 	plis := 0
-	h.tracks["TR_cam"] = &hubTrack{pub: pub, owner: "alice", kind: videomix.InputCamera, pli: func() { plis++ }}
+	h.tracks["TR_cam"] = &hubTrack{pub: pub, owner: "alice", kind: videomix.InputCamera, resume: func() { plis++ }}
 
 	h.trackMuted("TR_cam", true)
 	assert.True(t, mixer.isHidden("TR_cam"), "a camera turned off leaves the picture")

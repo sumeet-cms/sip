@@ -248,8 +248,8 @@ func soloLayout(inputs []layoutInput, solo string, w, h int) map[string]Rect {
 // Input receives the RTP packets of one room video track.
 type Input interface {
 	WriteRTP(p *rtp.Packet) error
-	// Decoding reports whether the input has decoded a picture yet (it needs a keyframe first).
-	Decoding() bool
+	// Frames counts the pictures the input has decoded (it needs a keyframe first).
+	Frames() uint64
 }
 
 // Output is one call's subscription to an output group.
