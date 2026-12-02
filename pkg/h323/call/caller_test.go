@@ -416,3 +416,79 @@ func TestRoutable(t *testing.T) {
 	require.True(t, routable(netip.MustParseAddr("192.168.1.20"), netip.MustParseAddr("192.168.1.20")))
 	require.False(t, routable(netip.MustParseAddr("0.0.0.0"), remote))
 }
+
+// TestCallerH46018Silent places a call on a connection an endpoint behind NAT opened without the
+// Facility it should send first (Poly Studio X30): it waits for our Setup.
+func TestCallerH46018Silent(t *testing.T) {
+	defer func(d time.Duration) { silentWait = d }(silentWait)
+	silentWait = 200 * time.Millisecond
+	l, calls := listen(t)
+	handed := make(chan net.Conn, 1)
+	l.OnSilentConnection(func(conn net.Conn) bool {
+		handed <- conn
+		return true
+	})
+
+	answered := make(chan *Media, 1)
+	go func() {
+		conn, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			return
+		}
+		// Silent: straight to waiting for the Setup.
+		c, err := Accept(conn, Config{H245Bind: "127.0.0.1", H245Advertise: netip.MustParseAddr("127.0.0.1")}, logger.GetLogger())
+		if err != nil {
+			return
+		}
+		_ = c.Alerting()
+		m, err := c.Answer(context.Background(), AnswerParams{LocalRTP: polyRTP, LocalRTCP: polyRTCP})
+		if err == nil {
+			answered <- m
+		}
+		<-c.Done()
+	}()
+
+	var conn net.Conn
+	select {
+	case conn = <-handed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no hand-off")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	caller, err := Dial(ctx, production(conn, ""))
+	require.NoError(t, err)
+	waitCh(t, caller.Alerting(), "no alerting")
+	_, err = caller.Wait(ctx)
+	require.NoError(t, err)
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not answered")
+	}
+	caller.Hangup()
+	select {
+	case <-calls:
+		t.Fatal("the hand-off became an incoming call")
+	default:
+	}
+}
+
+// TestListenerSetupNotSilent: a caller that sends its Setup at once is an incoming call, even
+// with a silent-connection taker set.
+func TestListenerSetupNotSilent(t *testing.T) {
+	l, calls := listen(t)
+	l.OnSilentConnection(func(conn net.Conn) bool {
+		t.Error("a connection with a Setup offered as silent")
+		return false
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() { _, _ = Dial(ctx, production(nil, l.Addr().String())) }()
+	select {
+	case c := <-calls:
+		require.NotNil(t, c)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no incoming call")
+	}
+}

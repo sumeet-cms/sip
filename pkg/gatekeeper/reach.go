@@ -228,6 +228,42 @@ func (s *Server) onSCR(m *h225.ServiceControlResponse, src netip.AddrPort) {
 	close(ch)
 }
 
+// OnSilentConnection takes a connection that sent nothing at first, from an endpoint we are
+// waiting on for a call: some endpoints (Poly Studio X30) open the connection our SCI asks for but
+// wait for our Setup without sending the Facility first. It is taken only when exactly one call
+// waits on that address, so the connection cannot be mistaken for another call's.
+func (s *Server) OnSilentConnection(conn net.Conn) bool {
+	from, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		return false
+	}
+	addr := from.Addr().Unmap()
+	s.reach.mu.Lock()
+	var id h225.GUID
+	var match *pendingReach
+	n := 0
+	for cid, p := range s.reach.calls {
+		if p.from == addr {
+			id, match = cid, p
+			n++
+		}
+	}
+	if n == 1 {
+		delete(s.reach.calls, id)
+	}
+	s.reach.mu.Unlock()
+	if n != 1 {
+		return false
+	}
+	select {
+	case match.conn <- conn:
+		s.log.Infow("H.460.18 connection without a Facility, taken for the call waiting on it", "from", from.String())
+		return true
+	default:
+		return false
+	}
+}
+
 // OnFacility takes the connection of an endpoint answering our SCI: its first message is a
 // Facility naming the call. It reports whether a pending call took the connection.
 func (s *Server) OnFacility(callID h225.GUID, conn net.Conn) bool {

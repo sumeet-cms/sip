@@ -190,6 +190,7 @@ func runService(ctx context.Context, c *cli.Command) error {
 			defer l.Close()
 			// Endpoints behind NAT connect to the call port for calls to them (H.460.18).
 			l.OnFacility(gk.OnFacility)
+			l.OnSilentConnection(gk.OnSilentConnection)
 			go func() {
 				if err := manager.ServeH323(l, h323Directory{gk}); err != nil {
 					log.Errorw("H.323 call signalling stopped", err)

@@ -238,3 +238,53 @@ func TestReachDirect(t *testing.T) {
 	_, err = g.Reach(context.Background(), rcf.EndpointID, h225.GUID{5})
 	require.ErrorIs(t, err, ErrUnreachable)
 }
+
+// TestReachH46018Silent: an endpoint (Poly Studio X30) opens the connection the SCI asks for but
+// sends no Facility; the connection from its address is taken for the one call waiting on it.
+func TestReachH46018Silent(t *testing.T) {
+	g := startGK(t)
+	ep := newFakeEndpoint(t, g)
+	rcf := ep.register("1001", polyFeatures, "10.0.0.5:1720")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	callID := h225.GUID{0x5e, 0x1e}
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := g.Reach(context.Background(), rcf.EndpointID, callID)
+		done <- result{c, err}
+	}()
+	sci, ok := ep.read(2 * time.Second).(*h225.ServiceControlIndication)
+	require.True(t, ok)
+	ep.send(&h225.ServiceControlResponse{RequestSeqNum: sci.RequestSeqNum, Result: 0})
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	server, err := ln.Accept()
+	require.NoError(t, err)
+	require.True(t, g.OnSilentConnection(server))
+	r := <-done
+	require.NoError(t, r.err)
+	assert.Equal(t, server, r.conn)
+	assert.False(t, g.OnSilentConnection(server), "only once")
+}
+
+func TestSilentConnectionNoCall(t *testing.T) {
+	g := startGK(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	server, err := ln.Accept()
+	require.NoError(t, err)
+	assert.False(t, g.OnSilentConnection(server), "no call waits on that address")
+}

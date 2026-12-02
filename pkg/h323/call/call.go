@@ -703,6 +703,49 @@ type Listener struct {
 
 	mu         sync.Mutex
 	onFacility func(callID h225.GUID, conn net.Conn) bool
+	onSilent   func(conn net.Conn) bool
+}
+
+// silentWait is how long a new connection may stay silent before it is offered to onSilent.
+var silentWait = time.Second
+
+// OnSilentConnection sets what takes connections that send nothing at first: an endpoint behind
+// NAT that opened its connection for a call we place (H.460.18) but waits for our Setup without
+// the Facility it should send first (Poly Studio X30). fn reports whether it took the
+// connection; otherwise the connection is read as usual.
+func (l *Listener) OnSilentConnection(fn func(conn net.Conn) bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.onSilent = fn
+}
+
+// prefixConn is a connection whose first bytes were already read.
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(b []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(b, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(b)
+}
+
+// waitFirstByte waits up to silentWait for a new connection's first byte. It returns the
+// connection to read from (with that byte put back), and whether the connection stayed silent.
+func waitFirstByte(conn net.Conn) (net.Conn, bool) {
+	var b [1]byte
+	_ = conn.SetReadDeadline(time.Now().Add(silentWait))
+	n, err := conn.Read(b[:])
+	_ = conn.SetReadDeadline(time.Time{})
+	if n == 1 {
+		return &prefixConn{Conn: conn, prefix: b[:1]}, false
+	}
+	var ne net.Error
+	return conn, err != nil && errors.As(err, &ne) && ne.Timeout()
 }
 
 // OnFacility sets what takes connections that start with a Facility: endpoints behind NAT
@@ -752,6 +795,17 @@ func (l *Listener) Serve(handle func(*Call)) error {
 			_ = tc.SetKeepAlivePeriod(30 * time.Second)
 		}
 		go func() {
+			l.mu.Lock()
+			onSilent := l.onSilent
+			l.mu.Unlock()
+			if onSilent != nil {
+				var silent bool
+				conn, silent = waitFirstByte(conn)
+				if silent && onSilent(conn) {
+					l.log.Debugw("H.323 connection without a Facility taken for a call we place", "remote", conn.RemoteAddr().String())
+					return
+				}
+			}
 			msg, err := readFirst(conn)
 			if err == nil && msg.Type == q931.Facility {
 				l.handOver(conn, msg)
