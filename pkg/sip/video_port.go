@@ -34,6 +34,8 @@ import (
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/media-sdk/srtp"
 	"github.com/livekit/protocol/logger"
+
+	"github.com/livekit/sip/pkg/videomix"
 )
 
 const (
@@ -117,6 +119,10 @@ type videoPort struct {
 	sigKeyframe atomic.Pointer[func()]
 	// lastSigKeyframe is when SIP INFO last asked for a keyframe (UnixNano).
 	lastSigKeyframe atomic.Int64
+	// kfPending is when a keyframe was asked of the endpoint and none has come since (UnixNano), or 0.
+	kfPending atomic.Int64
+	// repair re-encodes the endpoint's video if it ignores keyframe requests; nil if unavailable.
+	repair *videoRepair
 
 	closed core.Fuse
 	wg     sync.WaitGroup
@@ -256,8 +262,11 @@ func (v *videoPort) start(conf *VideoConfig) error {
 	v.conf = conf
 	v.rtcp.Start()
 
+	if conf.PeerSends() {
+		v.repair = newVideoRepair(v.log, v.mixerConfig(), repairBitrateKbps(conf, v.opts))
+	}
 	v.wg.Add(1)
-	go v.readLoop(rtpIn, decrypt, conf.receivePT(), conf.AltReceivePayloadType, newH264Passthrough(conf.Params.SPropParameterSets))
+	go v.readLoop(rtpIn, decrypt, conf.receivePT(), conf.AltReceivePayloadType, newH264Passthrough(conf.Params.SPropParameterSets), v.repair)
 
 	v.log.Infow("video started",
 		"payloadType", conf.PayloadType,
@@ -289,7 +298,54 @@ func (o *VideoOptions) keyframeMinInterval() time.Duration {
 	return o.KeyframeMinInterval
 }
 
-func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint8, pass *h264Passthrough) {
+// mixerConfig is the configuration of the call's video repair.
+func (v *videoPort) mixerConfig() videomix.Config {
+	if v.opts == nil {
+		return videomix.Config{}
+	}
+	return v.opts.Mixer
+}
+
+// repairBitrateKbps is the bitrate of re-encoded endpoint video: what the endpoint sends, within
+// what the room is given from SIP.
+func repairBitrateKbps(conf *VideoConfig, opts *VideoOptions) int {
+	kbps := opts.bitrateKbps()
+	if peer := int(conf.PeerBitrate / 1000); peer > 0 && peer < kbps {
+		kbps = peer
+	}
+	return max(kbps, 256)
+}
+
+// startRepair switches the call's video to the repair's re-encoded stream, numbered on from the
+// last packet pass forwarded.
+func (v *videoPort) startRepair(r *videoRepair, pass *h264Passthrough, waited time.Duration) {
+	next := pass.successor()
+	var (
+		mu  sync.Mutex
+		out []rtp.Packet
+	)
+	ok := r.activate(func(p *rtp.Packet) {
+		mu.Lock()
+		defer mu.Unlock()
+		box := v.sink.Load()
+		if box == nil || box.w == nil {
+			return
+		}
+		out = next.process(&p.Header, p.Payload, out)
+		for i := range out {
+			if err := box.w.WriteRTP(&out[i]); err != nil {
+				v.log.Debugw("cannot forward re-encoded video", "error", err)
+				break
+			}
+		}
+	})
+	if ok {
+		v.log.Infow("SIP endpoint ignores keyframe requests: re-encoding its video", "waited", waited.Round(time.Millisecond), "spec", r.spec.String())
+		r.requestKeyframe()
+	}
+}
+
+func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint8, pass *h264Passthrough, repair *videoRepair) {
 	defer v.wg.Done()
 	var (
 		buf      = make([]byte, videoMaxPacket+1)
@@ -351,11 +407,29 @@ func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint
 			haveSeq = true
 		}
 
+		if info := inspectH264(pkt.Payload); info.idrStart || info.sps != nil {
+			v.kfPending.Store(0) // the endpoint sent a keyframe
+		}
+		out = pass.process(&pkt.Header, pkt.Payload, out)
+		if repair != nil {
+			for i := range out {
+				repair.decode(&out[i])
+			}
+			if !repair.active() {
+				if since := v.kfPending.Load(); since != 0 {
+					if waited := time.Since(time.Unix(0, since)); waited > repairAfter {
+						v.startRepair(repair, pass, waited)
+					}
+				}
+			}
+			if repair.active() {
+				continue // the room gets the re-encoded stream
+			}
+		}
 		box := v.sink.Load()
 		if box == nil || box.w == nil {
 			continue
 		}
-		out = pass.process(&pkt.Header, pkt.Payload, out)
 		for i := range out {
 			if err := box.w.WriteRTP(&out[i]); err != nil {
 				if !refused {
@@ -451,8 +525,13 @@ func (v *videoPort) OnKeyframeRequest(fn func()) {
 // else PLI. Endpoints that negotiated neither usually still honour PLI.
 func (v *videoPort) RequestKeyframe() {
 	v.mu.Lock()
-	conf, sess := v.conf, v.rtcp
+	conf, sess, repair := v.conf, v.rtcp, v.repair
 	v.mu.Unlock()
+	// A re-encoding repair answers at once. The endpoint is still asked below: its keyframe lets
+	// the repair's decoder recover after a loss.
+	if repair == nil || !repair.requestKeyframe() {
+		v.kfPending.CompareAndSwap(0, time.Now().UnixNano())
+	}
 	ssrc := v.peerSSRC.Load()
 	if conf == nil || sess == nil {
 		return
@@ -549,6 +628,12 @@ func (v *videoPort) Close() {
 			_ = demux.Close()
 		}
 		v.wg.Wait()
+		v.mu.Lock()
+		repair := v.repair
+		v.mu.Unlock()
+		if repair != nil {
+			repair.close()
+		}
 		if err := v.rtpConn.unwrap().Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			v.log.Debugw("cannot close video RTP port", "error", err)
 		}

@@ -111,6 +111,19 @@ type h264Passthrough struct {
 	restarts uint64
 }
 
+// successor returns a passthrough for a replacement stream: its first packet is numbered on from
+// the last packet p forwarded, as for a new stream from the far end.
+func (p *h264Passthrough) successor() *h264Passthrough {
+	return &h264Passthrough{
+		sps:      slices.Clone(p.sps),
+		pps:      slices.Clone(p.pps),
+		started:  p.haveLast,
+		lastSeq:  p.lastSeq,
+		lastTS:   p.lastTS,
+		haveLast: p.haveLast,
+	}
+}
+
 // streamGapTS is the timestamp step between the last frame of a stream and the first of the next:
 // one frame at 30 fps on the 90 kHz video clock.
 const streamGapTS = 3000
