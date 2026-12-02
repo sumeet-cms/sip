@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+	psdp "github.com/pion/sdp/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/logger"
@@ -131,4 +132,13 @@ func TestH264PassthroughSuccessor(t *testing.T) {
 	h := rtp.Header{SSRC: 7, SequenceNumber: 10, Timestamp: 100}
 	out := next.process(&h, []byte{0x41, 0x9a}, nil)
 	require.Equal(t, uint16(10), out[0].SequenceNumber, "nothing forwarded yet: no renumbering")
+}
+
+func TestNeedsRepair(t *testing.T) {
+	h323 := &VideoConfig{PeerDirection: psdp.DirectionSendRecv}
+	require.True(t, needsRepair(h323), "no RTCP keyframe feedback: keyframes only through signaling")
+	webex := &VideoConfig{PeerDirection: psdp.DirectionSendRecv, Feedback: VideoFeedback{FIR: true, PLI: true}}
+	require.False(t, needsRepair(webex))
+	recvOnly := &VideoConfig{PeerDirection: psdp.DirectionRecvOnly}
+	require.False(t, needsRepair(recvOnly), "the endpoint sends no video")
 }

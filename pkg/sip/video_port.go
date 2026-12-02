@@ -262,8 +262,8 @@ func (v *videoPort) start(conf *VideoConfig) error {
 	v.conf = conf
 	v.rtcp.Start()
 
-	if conf.PeerSends() {
-		v.repair = newVideoRepair(v.log, v.mixerConfig(), repairBitrateKbps(conf, v.opts))
+	if needsRepair(conf) {
+		v.repair = newVideoRepair(v.log, v.mixerConfig(), v.opts.bitrateKbps())
 	}
 	v.wg.Add(1)
 	go v.readLoop(rtpIn, decrypt, conf.receivePT(), conf.AltReceivePayloadType, newH264Passthrough(conf.Params.SPropParameterSets), v.repair)
@@ -306,14 +306,14 @@ func (v *videoPort) mixerConfig() videomix.Config {
 	return v.opts.Mixer
 }
 
-// repairBitrateKbps is the bitrate of re-encoded endpoint video: what the endpoint sends, within
-// what the room is given from SIP.
-func repairBitrateKbps(conf *VideoConfig, opts *VideoOptions) int {
-	kbps := opts.bitrateKbps()
-	if peer := int(conf.PeerBitrate / 1000); peer > 0 && peer < kbps {
-		kbps = peer
-	}
-	return max(kbps, 256)
+// needsRepair reports whether a call's incoming video gets a standby repair: the endpoint sends
+// video and negotiated no RTCP keyframe feedback (every H.323 endpoint, legacy SIP ones), so the
+// bridge can only ask for keyframes through signaling, which some ignore. Endpoints that negotiated
+// FIR or PLI (Webex, Zoom, browsers' gateways) answer them, and are spared the standby decoding,
+// which costs a core's fraction per call. The re-encode runs at the bitrate the bridge asks SIP
+// endpoints to send (conf.PeerBitrate is what we may send, not what the endpoint sends).
+func needsRepair(conf *VideoConfig) bool {
+	return conf.PeerSends() && !conf.Feedback.FIR && !conf.Feedback.PLI
 }
 
 // startRepair switches the call's video to the repair's re-encoded stream, numbered on from the
