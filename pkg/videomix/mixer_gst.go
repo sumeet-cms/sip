@@ -148,6 +148,9 @@ type gstMixer struct {
 	participants map[string]Participant
 	joinOrder    []string
 	speakers     []string
+	current      []string        // speaking now, loudest first
+	speech       speechTracker   // who has spoken long enough to count as a speaker
+	speechTimer  *time.Timer     // replans when a current speaker will have spoken long enough
 	shown        map[string]bool // ShownParticipants, as last reported
 	retry        *time.Timer     // replans when a deferred promotion is due
 
@@ -770,6 +773,10 @@ func (m *gstMixer) relayoutLocked() {
 		inputs = append(inputs, layoutInput{ID: id, Owner: in.info.Owner, Kind: in.info.Kind, Visible: in.visible})
 	}
 	st := newPlanState(m.participants, m.joinOrder, m.speakers, inputs, m.conf.MaxTiles)
+	st.speaking = make(map[string]bool, len(m.current))
+	for _, id := range m.current {
+		st.speaking[id] = true
+	}
 	now := time.Now()
 	var retry time.Duration
 	shown := make(map[string]bool)
@@ -778,9 +785,13 @@ func (m *gstMixer) relayoutLocked() {
 		if v.planner == nil {
 			rects = soloLayout(inputs, v.view.Solo, m.conf.Width, m.conf.Height)
 		} else {
-			tiles, after := v.planner.plan(st, v.view.Exclude, m.conf.Width, m.conf.Height, now, m.conf.SpeakerDwell)
+			tiles, after, promo := v.planner.plan(st, v.view.Exclude, m.conf.Width, m.conf.Height, now, m.conf.SpeakerDwell)
 			if after > 0 && (retry == 0 || after < retry) {
 				retry = after
+			}
+			if promo != nil {
+				m.log.Infow("video grid promoted speaker", "view", v.view.String(),
+					"identity", promo.identity, "replaced", promo.replaced)
 			}
 			shownIdentities(tiles, shown)
 			rects = make(map[string]Rect, len(tiles))
@@ -856,17 +867,43 @@ func (m *gstMixer) RemoveParticipant(identity string) {
 	delete(m.participants, identity)
 	m.joinOrder = slices.DeleteFunc(m.joinOrder, func(s string) bool { return s == identity })
 	m.speakers = slices.DeleteFunc(m.speakers, func(s string) bool { return s == identity })
+	m.current = slices.DeleteFunc(m.current, func(s string) bool { return s == identity })
 	m.relayoutLocked()
 }
 
 func (m *gstMixer) SetActiveSpeakers(identities []string) {
-	if len(identities) == 0 {
-		return // silence: keep the order
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.speakers = speakerOrder(m.speakers, identities)
+	m.current = slices.Clone(identities) // silence clears the speaking border
+	m.updateSpeechLocked()
 	m.relayoutLocked()
+}
+
+// updateSpeechLocked moves the current speakers who have spoken long enough to the front of the
+// promotion order (silence keeps the order), and arranges to look again when the next one will
+// have. LiveKit reports no change while the same person keeps talking, hence the timer.
+func (m *gstMixer) updateSpeechLocked() {
+	m.speech.minSpeech = m.conf.MinSpeech
+	qualified, next := m.speech.update(time.Now(), m.current)
+	if len(qualified) > 0 {
+		m.speakers = speakerOrder(m.speakers, qualified)
+	}
+	if m.speechTimer != nil {
+		m.speechTimer.Stop()
+		m.speechTimer = nil
+	}
+	if next > 0 && !m.closed {
+		m.speechTimer = time.AfterFunc(next, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.closed {
+				return
+			}
+			m.speechTimer = nil
+			m.updateSpeechLocked()
+			m.relayoutLocked()
+		})
+	}
 }
 
 func (m *gstMixer) ShownParticipants() map[string]bool {
@@ -1260,6 +1297,9 @@ func (m *gstMixer) Close() {
 	m.closed = true
 	if m.retry != nil {
 		m.retry.Stop()
+	}
+	if m.speechTimer != nil {
+		m.speechTimer.Stop()
 	}
 	for _, v := range m.views {
 		if v.overlay != nil {

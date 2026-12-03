@@ -111,3 +111,27 @@ func TestRenderOverlayConcurrently(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRenderOverlaySpeakingBorder(t *testing.T) {
+	rects := gridLayout(2, 1280, 720)
+	tiles := []Tile{
+		{Kind: TileVideo, Rect: rects[0], Identity: "alice", Name: "Alice", InputID: "TR_a", Speaking: true},
+		{Kind: TileAvatar, Rect: rects[1], Identity: "bob", Name: "Bob"},
+	}
+	img := renderOverlay(tiles, 1280, 720)
+
+	a := rects[0]
+	w := borderWidth(a.H)
+	assert.Equal(t, speakingBorder, img.RGBAAt(a.X+a.W/2, a.Y+1), "top edge")
+	assert.Equal(t, speakingBorder, img.RGBAAt(a.X+1, a.Y+a.H/2), "left edge")
+	assert.Equal(t, speakingBorder, img.RGBAAt(a.X+a.W-1, a.Y+a.H/2), "right edge")
+	assert.Zero(t, img.RGBAAt(a.X+w+2, a.Y+a.H/2).A, "video shows inside the border")
+
+	b := rects[1]
+	assert.NotEqual(t, speakingBorder, img.RGBAAt(b.X+1, b.Y+b.H/2), "a quiet tile has no border")
+
+	// The border goes over a camera-off tile's fill too.
+	tiles[1].Speaking = true
+	img = renderOverlay(tiles, 1280, 720)
+	assert.Equal(t, speakingBorder, img.RGBAAt(b.X+1, b.Y+b.H/2))
+}

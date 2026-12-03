@@ -94,6 +94,9 @@ type Config struct {
 	MaxTiles int
 	// SpeakerDwell is the least time between two promotions of a speaker to a tile (default 2s).
 	SpeakerDwell time.Duration
+	// MinSpeech is how long a participant must speak without a break to count as a speaker for
+	// promotion (default 1s), so a cough or a short reply does not reshuffle the tiles.
+	MinSpeech time.Duration
 	// OnLayout, if set, is called (on its own goroutine) when the set of participants shown on
 	// grids changes. See Mixer.ShownParticipants.
 	OnLayout func()
@@ -118,6 +121,9 @@ func (c *Config) applyDefaults() {
 		c.MaxTiles = DefaultMaxTiles
 	}
 	c.MaxTiles = max(c.MaxTiles, 2)
+	if c.MinSpeech <= 0 {
+		c.MinSpeech = time.Second
+	}
 	if c.SpeakerDwell <= 0 {
 		c.SpeakerDwell = 2 * time.Second
 	}

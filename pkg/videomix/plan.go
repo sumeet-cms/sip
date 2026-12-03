@@ -57,6 +57,9 @@ type Tile struct {
 	Name     string
 	InputID  string // the input shown, for TileVideo and TileScreen
 	Overflow int    // for TileOverflow
+	// Speaking marks the tile of a participant speaking now, framed so viewers can tell who
+	// talks. Only set on a grid of two or more participants.
+	Speaking bool
 }
 
 // viewPlan is what one view shows.
@@ -69,8 +72,9 @@ type viewPlan struct {
 // planState is the room as the planner sees it.
 type planState struct {
 	participants map[string]Participant
-	joinOrder    []string // identities, in the order they joined
-	speakers     []string // identities, most recent speaker first
+	joinOrder    []string        // identities, in the order they joined
+	speakers     []string        // identities, most recent speaker first
+	speaking     map[string]bool // identities speaking now
 	inputs       []layoutInput
 	maxTiles     int
 }
@@ -109,9 +113,9 @@ func newPlanState(participants map[string]Participant, joinOrder, speakers []str
 // a tile: tiles keep their order, newcomers are added at the end. When they don't, maxTiles-1
 // tiles hold participants and the last one shows how many have no tile; a participant without
 // a tile who speaks takes, in place, the tile of the participant who spoke least recently, at
-// most once per dwell (canSwap). swapped reports that a swap happened, and pending that one
-// waits for canSwap.
-func planSlots(st *planState, exclude string, prev []string, canSwap bool) (slots []string, overflow int, swapped, pending bool) {
+// most once per dwell (canSwap). promoted is who took a tile in a swap and replaced whose tile it
+// was (both empty without a swap); pending reports that a swap waits for canSwap.
+func planSlots(st *planState, exclude string, prev []string, canSwap bool) (slots []string, overflow int, promoted, replaced string, pending bool) {
 	cands := make([]string, 0, len(st.joinOrder))
 	isCand := make(map[string]bool, len(st.joinOrder))
 	for _, id := range st.joinOrder {
@@ -174,13 +178,13 @@ func planSlots(st *planState, exclude string, prev []string, canSwap bool) (slot
 		rest = rest[1:]
 	}
 	if overflow == 0 || len(rest) == 0 || len(slots) == 0 {
-		return slots, overflow, false, false
+		return slots, overflow, "", "", false
 	}
 	// Promotion: the best ranked participant without a tile, if they spoke more recently than
 	// someone on a tile, takes the tile of whoever spoke least recently.
 	best := rest[0]
 	if rank[best] >= len(st.speakers) {
-		return slots, overflow, false, false // has not spoken
+		return slots, overflow, "", "", false // has not spoken
 	}
 	worst := 0
 	for i, id := range slots {
@@ -189,13 +193,14 @@ func planSlots(st *planState, exclude string, prev []string, canSwap bool) (slot
 		}
 	}
 	if rank[best] >= rank[slots[worst]] {
-		return slots, overflow, false, false
+		return slots, overflow, "", "", false
 	}
 	if !canSwap {
-		return slots, overflow, false, true
+		return slots, overflow, "", "", true
 	}
+	replaced = slots[worst]
 	slots[worst] = best
-	return slots, overflow, true, false
+	return slots, overflow, best, replaced, false
 }
 
 // planGrid places a grid view: the chosen participants, then the "+N" tile.
@@ -234,7 +239,7 @@ func planGrid(st *planState, exclude string, slots []string, overflow int, w, h 
 	tiles := make([]Tile, 0, n)
 	for i, id := range slots {
 		p := st.participants[id]
-		t := Tile{Kind: TileAvatar, Rect: rects[i], Identity: id, Name: p.displayName()}
+		t := Tile{Kind: TileAvatar, Rect: rects[i], Identity: id, Name: p.displayName(), Speaking: len(slots) > 1 && st.speaking[id]}
 		if in := cams[id]; in != "" && p.Camera {
 			t.Kind, t.InputID = TileVideo, in
 		}
@@ -252,18 +257,26 @@ type gridPlanner struct {
 	lastSwap time.Time
 }
 
-// plan returns the view's tiles, and how long until a deferred promotion is due (0 if none).
-func (g *gridPlanner) plan(st *planState, exclude string, w, h int, now time.Time, dwell time.Duration) ([]Tile, time.Duration) {
+// promotion is a speaker given a tile in place of someone else.
+type promotion struct {
+	identity, replaced string
+}
+
+// plan returns the view's tiles, how long until a deferred promotion is due (0 if none), and the
+// promotion it made, if any.
+func (g *gridPlanner) plan(st *planState, exclude string, w, h int, now time.Time, dwell time.Duration) ([]Tile, time.Duration, *promotion) {
 	canSwap := now.Sub(g.lastSwap) >= dwell
-	slots, overflow, swapped, pending := planSlots(st, exclude, g.slots, canSwap)
+	slots, overflow, promoted, replaced, pending := planSlots(st, exclude, g.slots, canSwap)
 	g.slots = slots
 	var retry time.Duration
-	if swapped {
+	var promo *promotion
+	if promoted != "" {
 		g.lastSwap = now
+		promo = &promotion{identity: promoted, replaced: replaced}
 	} else if pending {
 		retry = dwell - now.Sub(g.lastSwap)
 	}
-	return planGrid(st, exclude, slots, overflow, w, h), retry
+	return planGrid(st, exclude, slots, overflow, w, h), retry, promo
 }
 
 // shownIdentities are the participants whose video a set of tiles shows or could show.
@@ -273,6 +286,40 @@ func shownIdentities(tiles []Tile, into map[string]bool) {
 			into[t.Identity] = true
 		}
 	}
+}
+
+// speechTracker tells real speech from blips: a participant counts as having spoken, for the
+// grid's promotion order, once they have been an active speaker for minSpeech without a break.
+// A cough or a "yes" from someone without a tile then does not reshuffle the tiles.
+type speechTracker struct {
+	minSpeech time.Duration
+	since     map[string]time.Time // current speakers, since when they speak
+}
+
+// update takes the room's current speakers, loudest first. It returns those who have spoken for
+// minSpeech, in that order, and how long until the next one will have (0 if nobody is waiting).
+func (s *speechTracker) update(now time.Time, current []string) (qualified []string, next time.Duration) {
+	if s.since == nil {
+		s.since = make(map[string]time.Time)
+	}
+	for id := range s.since {
+		if !slices.Contains(current, id) {
+			delete(s.since, id) // stopped: speaking again starts afresh
+		}
+	}
+	for _, id := range current {
+		since, ok := s.since[id]
+		if !ok {
+			since = now
+			s.since[id] = now
+		}
+		if left := s.minSpeech - now.Sub(since); left <= 0 {
+			qualified = append(qualified, id)
+		} else if next == 0 || left < next {
+			next = left
+		}
+	}
+	return qualified, next
 }
 
 // speakerOrder puts the current speakers first, loudest first, then the earlier order.

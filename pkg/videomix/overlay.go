@@ -40,6 +40,9 @@ var (
 	tileBackground     = color.RGBA{0x2b, 0x2d, 0x31, 0xff}
 	overflowBackground = color.RGBA{0x3c, 0x40, 0x43, 0xff}
 	labelBackground    = color.RGBA{0, 0, 0, 0x8c} // premultiplied: black at 55%
+	// speakingBorder frames the tile of whoever speaks: the browsers' speaking colour
+	// (oklch(0.78 0.18 145) in Meet).
+	speakingBorder = color.RGBA{0x61, 0xd4, 0x6a, 0xff}
 	// Avatar circle colours, picked by identity.
 	avatarColors = []color.RGBA{
 		{0x1a, 0x73, 0xe8, 0xff}, {0xd9, 0x30, 0x25, 0xff}, {0x18, 0x80, 0x38, 0xff},
@@ -198,6 +201,25 @@ func drawLabel(dst draw.Image, r image.Rectangle, name string) {
 	drawText(dst, f, text, box.Min.X+pad, baseline, color.White)
 }
 
+// borderWidth is the speaking border's width for a tile: thin on small tiles, never under 3
+// pixels, so it survives the picture being scaled down for an endpoint.
+func borderWidth(tileH int) int {
+	return min(max(tileH/60, 3), 8)
+}
+
+// drawBorder frames r from the inside with c, w pixels wide.
+func drawBorder(dst draw.Image, r image.Rectangle, w int, c color.Color) {
+	u := image.NewUniform(c)
+	for _, e := range []image.Rectangle{
+		image.Rect(r.Min.X, r.Min.Y, r.Max.X, r.Min.Y+w),
+		image.Rect(r.Min.X, r.Max.Y-w, r.Max.X, r.Max.Y),
+		image.Rect(r.Min.X, r.Min.Y, r.Min.X+w, r.Max.Y),
+		image.Rect(r.Max.X-w, r.Min.Y, r.Max.X, r.Max.Y),
+	} {
+		draw.Draw(dst, e.Intersect(r), u, image.Point{}, draw.Src)
+	}
+}
+
 func rectOf(t Tile) image.Rectangle {
 	return image.Rect(t.Rect.X, t.Rect.Y, t.Rect.X+t.Rect.W, t.Rect.Y+t.Rect.H)
 }
@@ -239,6 +261,9 @@ func renderOverlay(tiles []Tile, w, h int) *image.RGBA {
 			if f := face(true, min(r.Dx(), r.Dy())/4); f != nil {
 				drawCentered(img, f, fmt.Sprintf("+%d", t.Overflow), r, color.White)
 			}
+		}
+		if t.Speaking && (t.Kind == TileVideo || t.Kind == TileAvatar) {
+			drawBorder(img, r, borderWidth(r.Dy()), speakingBorder)
 		}
 	}
 	return img
