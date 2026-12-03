@@ -106,6 +106,7 @@ type fakeOutput struct{}
 
 func (fakeOutput) Spec() videomix.OutputSpec { return videomix.OutputSpec{} }
 func (fakeOutput) RequestKeyframe()          {}
+func (fakeOutput) SetBitrateLimit(int)       {}
 func (fakeOutput) Close()                    {}
 func (m *fakeMixer) Stats() videomix.Stats   { return videomix.Stats{} }
 func (m *fakeMixer) Close()                  { m.closed.Store(true) }

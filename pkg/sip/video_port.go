@@ -20,11 +20,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/frostbyte73/core"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	psdp "github.com/pion/sdp/v3"
 	psrtp "github.com/pion/srtp/v3"
@@ -62,6 +64,9 @@ type VideoPort interface {
 	RequestKeyframe()
 	// OnKeyframeRequest sets the callback for keyframe requests from the SIP endpoint.
 	OnKeyframeRequest(fn func())
+	// OnBitrateLimit sets the callback for the bitrate the SIP endpoint asks us to stay under
+	// (TMMBR or REMB), in kbps. It is called at once with the current limit, if any.
+	OnBitrateLimit(fn func(kbps int))
 	// KeyframeRequested reports a keyframe request the SIP endpoint sent through signaling
 	// (SIP INFO picture_fast_update, RFC 5168) rather than RTCP.
 	KeyframeRequested()
@@ -116,6 +121,9 @@ type videoPort struct {
 	sink        atomic.Pointer[videoWriterBox]
 	peerSSRC    atomic.Uint32
 	onKeyframe  atomic.Pointer[func()]
+	onBitrate   atomic.Pointer[func(int)]
+	limitKbps   atomic.Int64 // the endpoint's latest bitrate limit; 0 for none
+	feedback    videoFeedback
 	sigKeyframe atomic.Pointer[func()]
 	// lastSigKeyframe is when SIP INFO last asked for a keyframe (UnixNano).
 	lastSigKeyframe atomic.Int64
@@ -250,12 +258,21 @@ func (v *videoPort) start(conf *VideoConfig) error {
 		Log:                 v.log,
 		Handlers: mrtcp.Handlers{
 			OnKeyframeRequest: func(ssrc uint32, method mrtcp.KeyframeMethod) {
+				v.feedback.keyframeRequested(method)
 				if fn := v.onKeyframe.Load(); fn != nil {
 					(*fn)()
 				}
 			},
 			OnBitrateLimit: func(ssrc uint32, bps uint64) {
-				v.log.Debugw("peer limits video bitrate", "bps", bps)
+				v.setBitrateLimit("tmmbr", bps)
+			},
+			OnREMB: func(bps float32, ssrcs []uint32) {
+				if slices.Contains(ssrcs, v.ssrc) || len(ssrcs) == 0 {
+					v.setBitrateLimit("remb", uint64(bps))
+				}
+			},
+			OnReceptionReport: func(r rtcp.ReceptionReport) {
+				v.feedback.report(v.log, r, int(v.limitKbps.Load()))
 			},
 		},
 	})
@@ -519,6 +536,30 @@ func (v *videoPort) OnKeyframeRequest(fn func()) {
 		return
 	}
 	v.onKeyframe.Store(&fn)
+}
+
+func (v *videoPort) OnBitrateLimit(fn func(kbps int)) {
+	if fn == nil {
+		v.onBitrate.Store(nil)
+		return
+	}
+	v.onBitrate.Store(&fn)
+	if kbps := v.limitKbps.Load(); kbps > 0 {
+		fn(int(kbps))
+	}
+}
+
+// setBitrateLimit applies a bitrate the endpoint asked us to stay under.
+func (v *videoPort) setBitrateLimit(source string, bps uint64) {
+	kbps := int64(bps / 1000)
+	if old := v.limitKbps.Swap(kbps); old == kbps {
+		return
+	} else {
+		v.log.Infow("SIP endpoint limits video bitrate", "source", source, "kbps", kbps, "was", old)
+	}
+	if fn := v.onBitrate.Load(); fn != nil {
+		(*fn)(int(kbps))
+	}
 }
 
 // RequestKeyframe asks the SIP endpoint for a keyframe, using FIR if negotiated (Cisco prefers it),

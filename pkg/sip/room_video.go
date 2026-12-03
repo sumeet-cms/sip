@@ -319,6 +319,10 @@ func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts
 		return nil, nil, nil, err
 	}
 	log.Infow("sending composed room video to SIP", "spec", out.Spec().String(), "view", view.String())
+	// Stay under the bitrate the endpoint asks for: what it cannot take is lost on the way, and
+	// each loss corrupts its picture until a keyframe. The handler is replaced by the call's next
+	// composed subscription; a closed output ignores it.
+	v.OnBitrateLimit(out.SetBitrateLimit)
 	ready := func() bool { return hub.ready(view) }
 	return out, ready, func() {
 		out.Close()

@@ -57,6 +57,7 @@ type fakeRepairOutput struct {
 
 func (o *fakeRepairOutput) Spec() videomix.OutputSpec { return o.spec }
 func (o *fakeRepairOutput) RequestKeyframe()          { o.m.keyframes++ }
+func (o *fakeRepairOutput) SetBitrateLimit(int)       {}
 func (o *fakeRepairOutput) Close()                    {}
 
 func newTestRepair() (*videoRepair, *fakeRepairMixer) {

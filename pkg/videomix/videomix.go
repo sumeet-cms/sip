@@ -258,6 +258,9 @@ type Output interface {
 	Spec() OutputSpec
 	// RequestKeyframe forces a keyframe on the group's encoder (rate-limited).
 	RequestKeyframe()
+	// SetBitrateLimit caps the group's bitrate for this subscriber's endpoint (kbps, 0: no cap).
+	// A group shared by several endpoints runs at the lowest cap.
+	SetBitrateLimit(kbps int)
 	// Close stops delivery to this call. The group's encoder stops with its last subscriber.
 	Close()
 }

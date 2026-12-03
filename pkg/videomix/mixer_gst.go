@@ -511,6 +511,13 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 	if err != nil {
 		return nil, err
 	}
+	if dec == "avdec_h264" {
+		// After a loss the decoder would output pictures built on missing references (smeared,
+		// colored blocks), which the mixer would compose and re-encode cleanly, so no keyframe
+		// request from the endpoint could clear them. Hold the last good picture instead until the
+		// keyframe the feed asks for arrives.
+		_ = els[slices.Index(names, dec)].SetProperty("output-corrupt", false)
+	}
 	jb := els[0]
 	_ = jb.SetProperty("latency", uint(100))
 	_ = jb.SetProperty("drop-on-latency", true)
@@ -888,7 +895,13 @@ type gstGroup struct {
 	// kfWanted makes the frame gate pass the next frame, so a keyframe request is answered at
 	// once even on a still picture.
 	kfWanted atomic.Bool
+	limits   map[uint64]int // subscribers' bitrate limits (kbps), from their endpoints' TMMBR/REMB
+	kbps     int            // the encoder's current bitrate
+	done     chan struct{}  // closed when the group stops
+	stopOnce sync.Once
 }
+
+func (g *gstGroup) stop() { g.stopOnce.Do(func() { close(g.done) }) }
 
 func (m *gstMixer) AddOutput(spec OutputSpec, view View, onPacket func(*rtp.Packet)) (Output, error) {
 	spec = spec.normalize(m.conf)
@@ -915,6 +928,7 @@ func (m *gstMixer) AddOutput(spec OutputSpec, view View, onPacket func(*rtp.Pack
 			return nil, err
 		}
 		v.groups[spec] = g
+		go g.periodicKeyframes()
 	}
 	id := g.nextSub.Add(1)
 	g.mu.Lock()
@@ -989,6 +1003,9 @@ func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error
 		enc:     enc,
 		subs:    make(map[uint64]func(*rtp.Packet)),
 		pk:      newH264Packetizer(spec.PacketizationMode),
+		limits:  make(map[uint64]int),
+		kbps:    spec.BitrateKbps,
+		done:    make(chan struct{}),
 	}
 	sink.SetCallbacks(&app.SinkCallbacks{NewSampleFunc: g.onSample})
 
@@ -1116,10 +1133,12 @@ func (g *gstGroup) removeSub(id uint64) {
 	delete(g.subs, id)
 	empty := len(g.subs) == 0
 	g.mu.Unlock()
+	g.setLimit(id, 0)
 	if !empty || m.closed || v.groups[g.spec] != g {
 		return
 	}
 	delete(v.groups, g.spec)
+	g.stop()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	tee := v.tee
@@ -1139,14 +1158,83 @@ func (g *gstGroup) removeSub(id uint64) {
 }
 
 type gstOutput struct {
-	g    *gstGroup
-	id   uint64
-	once sync.Once
+	g      *gstGroup
+	id     uint64
+	once   sync.Once
+	closed atomic.Bool
 }
 
 func (o *gstOutput) Spec() OutputSpec { return o.g.spec }
 func (o *gstOutput) RequestKeyframe() { o.g.forceKeyframe(false) }
-func (o *gstOutput) Close()           { o.once.Do(func() { o.g.removeSub(o.id) }) }
+func (o *gstOutput) Close() {
+	o.once.Do(func() {
+		o.closed.Store(true)
+		o.g.removeSub(o.id)
+	})
+}
+
+func (o *gstOutput) SetBitrateLimit(kbps int) {
+	if !o.closed.Load() {
+		o.g.setLimit(o.id, kbps)
+	}
+}
+
+// minLimitKbps is the lowest bitrate an endpoint's limit can set: below it a 720p picture is mush.
+const minLimitKbps = 256
+
+// setLimit records a subscriber's bitrate limit (0: none) and runs the encoder at the lowest
+// limit of its subscribers, never above the spec's bitrate. Sending more than an endpoint asked
+// for gets packets dropped on the way, and each loss corrupts its picture until a keyframe.
+func (g *gstGroup) setLimit(id uint64, kbps int) {
+	g.mu.Lock()
+	if _, ok := g.subs[id]; ok && kbps > 0 {
+		g.limits[id] = kbps
+	} else {
+		delete(g.limits, id)
+	}
+	want := g.spec.BitrateKbps
+	for _, l := range g.limits {
+		want = min(want, max(l, minLimitKbps))
+	}
+	old := g.kbps
+	g.kbps = want
+	g.mu.Unlock()
+	if want == old {
+		return
+	}
+	switch g.encoder {
+	case "openh264enc":
+		_ = g.enc.SetProperty("bitrate", uint(want*1000))
+	default: // x264enc, vah264enc, nvh264enc: kbps
+		_ = g.enc.SetProperty("bitrate", uint(want))
+	}
+	g.m.log.Infow("video mixer encoder bitrate", "view", g.view.view.String(), "spec", g.spec.String(),
+		"kbps", want, "was", old)
+}
+
+// keyframeEvery is the longest an encoder goes without a keyframe. key-int-max counts encoded
+// frames, and the frame gate encodes as few as 1 a second on a still share: without this, an
+// endpoint that lost a packet and did not ask for a keyframe (or whose request was lost) would
+// show a corrupted picture for minutes.
+const keyframeEvery = 10 * time.Second
+
+func (g *gstGroup) periodicKeyframes() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-g.done:
+			return
+		case now := <-t.C:
+			g.mu.Lock()
+			due := now.Sub(g.lastKF) >= keyframeEvery
+			g.mu.Unlock()
+			if due {
+				g.forceKeyframe(true)
+			}
+		}
+	}
+}
 
 func (m *gstMixer) Stats() Stats {
 	m.mu.Lock()
@@ -1176,6 +1264,9 @@ func (m *gstMixer) Close() {
 	for _, v := range m.views {
 		if v.overlay != nil {
 			close(v.overlay.done)
+		}
+		for _, g := range v.groups {
+			g.stop()
 		}
 	}
 	m.mu.Unlock()
