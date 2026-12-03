@@ -259,6 +259,10 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 				h.trackMuted(pub.SID(), false)
 			},
 			OnTrackSubscribed: func(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+				if pub.Kind() == lksdk.TrackKindAudio {
+					go drainAudio(track) // subscribed only to hear who speaks, see listenForSpeech
+					return
+				}
 				go h.feed(track, pub, rp)
 			},
 			OnTrackUnpublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
@@ -282,6 +286,31 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 		}
 	}
 	return room, nil
+}
+
+// listenForSpeech subscribes the hub to a participant's audio. LiveKit only tells a participant
+// about the speakers it is subscribed to, and the hub otherwise subscribes only to the cameras on
+// its tiles: someone without a tile who spoke was never reported, so never promoted to one. The
+// audio is read and dropped; an Opus stream costs next to nothing.
+func (h *videoHub) listenForSpeech(pub *lksdk.RemoteTrackPublication) {
+	if pub.Source() != livekit.TrackSource_MICROPHONE {
+		return
+	}
+	go func() {
+		if err := pub.SetSubscribed(true); err != nil {
+			h.log.Debugw("cannot subscribe to room audio for speaker updates", "error", err, "trackID", pub.SID())
+		}
+	}()
+}
+
+// drainAudio reads a subscribed audio track until it ends, so its packets do not pile up.
+func drainAudio(track *webrtc.TrackRemote) {
+	buf := make([]byte, 1500)
+	for {
+		if _, _, err := track.Read(buf); err != nil {
+			return
+		}
+	}
 }
 
 // composableCodec returns the mixer codec and kind of a room track. ok is false if it is not composed:
@@ -363,6 +392,10 @@ func (h *videoHub) cameraChanged(identity string) {
 }
 
 func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication, owner string) {
+	if pub.Kind() == lksdk.TrackKindAudio {
+		h.listenForSpeech(pub)
+		return
+	}
 	_, kind, ok := composableCodec(pub.Kind(), pub.Source(), pub.MimeType())
 	if !ok {
 		return
