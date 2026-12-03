@@ -17,6 +17,7 @@ package sip
 import (
 	"testing"
 
+	"github.com/pion/rtcp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/logger"
@@ -38,4 +39,18 @@ func TestVideoPortBitrateLimit(t *testing.T) {
 	v.OnBitrateLimit(nil)
 	v.setBitrateLimit("tmmbr", 2_000_000)
 	require.Equal(t, []int{1000, 640}, got)
+}
+
+func TestVideoFeedbackLostInWindow(t *testing.T) {
+	var f videoFeedback
+	log := logger.NewTestLogger(t)
+	f.report(log, rtcp.ReceptionReport{TotalLost: 0}, 0)
+	f.report(log, rtcp.ReceptionReport{TotalLost: 3}, 0)
+	f.report(log, rtcp.ReceptionReport{TotalLost: 7}, 0)
+	require.Equal(t, uint32(0), f.baseLost, "the window counts from its first report")
+
+	f.since = f.since.Add(-feedbackEvery) // the next report closes the window
+	f.report(log, rtcp.ReceptionReport{TotalLost: 7}, 0)
+	require.Equal(t, uint32(7), f.baseLost, "the next window counts from where this one ended")
+	require.Zero(t, f.reports)
 }

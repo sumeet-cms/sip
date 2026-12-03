@@ -35,7 +35,8 @@ type videoFeedback struct {
 	since    time.Time
 	reports  int
 	maxLost  uint8  // worst fraction lost in a report (/256)
-	lastLost uint32 // cumulative packets lost, as of the last report
+	baseLost uint32 // cumulative packets lost when the window started
+	haveBase bool
 	jitter   uint32 // worst interarrival jitter (RTP units, 90kHz)
 	pli, fir int
 }
@@ -58,21 +59,25 @@ func (f *videoFeedback) report(log logger.Logger, r rtcp.ReceptionReport, limitK
 	if f.since.IsZero() {
 		f.since = now
 	}
+	if !f.haveBase {
+		// The first report's losses happened before we were counting: they show in lostTotal.
+		f.baseLost, f.haveBase = r.TotalLost, true
+	}
 	f.reports++
 	f.maxLost = max(f.maxLost, r.FractionLost)
 	f.jitter = max(f.jitter, r.Jitter)
-	prevLost := f.lastLost
-	f.lastLost = r.TotalLost
 	if now.Sub(f.since) < feedbackEvery {
 		return
 	}
+	lost := int64(r.TotalLost) - int64(f.baseLost)
 	log.Infow("SIP endpoint video feedback",
 		"maxLossPct", fmt.Sprintf("%.1f", float64(f.maxLost)*100/256),
 		"lostTotal", r.TotalLost,
-		"lostSinceLast", int64(r.TotalLost)-int64(prevLost),
+		"lostInWindow", lost,
 		"jitterMs", f.jitter/90,
 		"pli", f.pli, "fir", f.fir,
 		"limitKbps", limitKbps,
 		"reports", f.reports)
 	f.since, f.reports, f.maxLost, f.jitter, f.pli, f.fir = now, 0, 0, 0, 0, 0
+	f.baseLost = r.TotalLost
 }
