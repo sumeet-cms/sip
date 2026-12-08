@@ -16,6 +16,7 @@ package sip
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -362,6 +363,54 @@ func TestH323UnregisteredCallerPasswordTrunk(t *testing.T) {
 	tt.mu.Lock()
 	defer tt.mu.Unlock()
 	require.Empty(t, tt.dispatch, "never dispatched")
+}
+
+// With registrar.registered_source_ip set, a registered endpoint's call to a meeting is matched
+// against the trunks and dispatch rules as coming from that address; an unregistered caller
+// keeps its own.
+func TestH323RegisteredSourceIP(t *testing.T) {
+	for _, registered := range []bool{true, false} {
+		t.Run(fmt.Sprint("registered=", registered), func(t *testing.T) {
+			var (
+				mu      sync.Mutex
+				authSrc []string
+			)
+			setup := []func(tt *h323Test){func(tt *h323Test) {
+				tt.h.manager.conf.Registrar.RegisteredSourceIP = "127.0.0.2"
+				tt.h.manager.handler.(*TestHandler).GetAuthCredentialsFunc = func(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
+					mu.Lock()
+					authSrc = append(authSrc, call.SourceIp)
+					mu.Unlock()
+					return AuthInfo{Result: AuthAccept, TrunkID: "ST_test"}, nil
+				}
+			}}
+			if !registered {
+				setup = append([]func(tt *h323Test){allowUnregistered(call.PortRange{})}, setup...)
+			}
+			tt := newH323Test(t, registered, setup...)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+			require.NoError(t, err)
+			defer udp.Close()
+			caller := tt.dial(t, netip.AddrPortFrom(tt.h.manager.sconf.MediaIP, uint16(udp.LocalAddr().(*net.UDPAddr).Port)))
+			_, err = caller.Wait(ctx)
+			require.NoError(t, err)
+			want := "127.0.0.1" // the caller's own address
+			if registered {
+				want = "127.0.0.2"
+			}
+			mu.Lock()
+			require.Equal(t, []string{want}, authSrc, "trunk matching")
+			mu.Unlock()
+			tt.mu.Lock()
+			require.Len(t, tt.dispatch, 1)
+			require.Equal(t, want, tt.dispatch[0].SourceIp, "dispatch rules")
+			require.Equal(t, "127.0.0.1", tt.dispatch[0].From.Ip, "the endpoint's real address is kept")
+			tt.mu.Unlock()
+			caller.Hangup()
+		})
+	}
 }
 
 func TestUnregisteredH323CallerName(t *testing.T) {

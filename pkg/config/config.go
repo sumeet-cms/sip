@@ -282,6 +282,14 @@ type RegistrarConfig struct {
 	// H323 makes the service an H.323 gatekeeper too: H.323 endpoints register extensions of the
 	// same domain, sharing accounts and the binding store with SIP.
 	H323 GatekeeperConfig `yaml:"h323"`
+
+	// RegisteredSourceIP, if set, is the source address LiveKit's trunk matching and dispatch
+	// rules see for a call to a meeting (not an extension) from an endpoint registered here,
+	// SIP or H.323, in place of the endpoint's own address. Registered phones then reach
+	// meetings from wherever they are, through one inbound trunk that allows this address
+	// (e.g. 127.0.0.2), instead of every network a phone may be on. The real address is still
+	// used for the call itself and logged.
+	RegisteredSourceIP string `yaml:"registered_source_ip"`
 }
 
 // GatekeeperConfig configures the H.323 gatekeeper (H.225.0 RAS) and H.323 calls.
@@ -358,6 +366,11 @@ func (r *RegistrarConfig) applyDefaults() error {
 	}
 	if r.Domain == "" {
 		return fmt.Errorf("registrar.domain is required when the registrar is enabled")
+	}
+	if r.RegisteredSourceIP != "" {
+		if _, err := netip.ParseAddr(r.RegisteredSourceIP); err != nil {
+			return fmt.Errorf("registrar.registered_source_ip %q is not an IP address", r.RegisteredSourceIP)
+		}
 	}
 	def := func(v *int, d int) {
 		if *v <= 0 {

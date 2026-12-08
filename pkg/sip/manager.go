@@ -271,3 +271,12 @@ func (cm *callManager) Stop() {
 		c.Shutdown(ctx)
 	}
 }
+
+// registeredSourceIP is the source address a registered endpoint's call to a meeting is matched
+// with (registrar.registered_source_ip), or "" to match it by its own address.
+func (cm *callManager) registeredSourceIP() string {
+	if cm.conf == nil {
+		return ""
+	}
+	return cm.conf.Registrar.RegisteredSourceIP
+}

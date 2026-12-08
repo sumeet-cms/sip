@@ -604,12 +604,14 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	// To a registered extension it rings that extension through a LiveKit room; anything else
 	// (a meeting) takes the usual trunk and dispatch rule path below.
 	var pbx *pbxCall
+	registeredCaller := false
 	if cm.registrar != nil && (cm.registrar.IsOurDomain(from.Host) || cm.registrar.IsRegisteredSource(ctx, from.User, req)) {
 		caller, ok := cm.registrar.AuthenticateCall(ctx, req, tx)
 		if !ok {
 			rejectInvite(stats.ClientError("unauthorized"))
 			return psrpc.NewErrorf(psrpc.PermissionDenied, "registered endpoint not authenticated")
 		}
+		registeredCaller = true
 		log = log.WithValues("callerExtension", caller.Extension)
 		cc.log = log
 		// Route by the Request-URI (RFC 3261 §16), and only to extensions of our domain.
@@ -666,6 +668,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		return call.handleInvite(call.ctx, req, "", cm.conf)
 	}
 
+	if src := cm.registeredSourceIP(); registeredCaller && src != "" {
+		// A registered endpoint calling a meeting: matched as coming from the registrar.
+		log = log.WithValues("registeredSource", src)
+		cc.log = log
+		log.Infow("registered endpoint to a meeting, matched by the registrar's source", "endpointIP", callInfo.SourceIp)
+		callInfo.SourceIp = src
+	}
 	tauth := cmon.StageDurTimer("get-auth")
 	r, err := cm.handler.GetAuthCredentials(ctx, callInfo)
 	authDur := tauth()

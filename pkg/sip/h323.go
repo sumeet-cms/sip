@@ -389,6 +389,11 @@ func (cm *callManager) newH323Call(c *call.Call, id LocalTag, log logger.Logger,
 			To:        &livekit.SIPUri{User: dest, Host: domain},
 		},
 	}
+	if src := cm.registeredSourceIP(); registered && pbx == nil && src != "" {
+		// A registered endpoint calling a meeting: matched as coming from the registrar.
+		h.info.SourceIp = src
+		h.log = log.WithValues("registeredSource", src)
+	}
 	h.mon.InviteReq()
 	cm.cmu.Lock()
 	cm.h323Calls[id] = h
