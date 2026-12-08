@@ -27,7 +27,12 @@ import (
 )
 
 // srvTimeout bounds the DNS lookups of one dial-out.
-const srvTimeout = 3 * time.Second
+const srvTimeout = 5 * time.Second
+
+// srvGrace is how long, once a less preferred service has answered, we still wait for a more
+// preferred one. A resolver that has the records answers in milliseconds; one still pending
+// after this is a slow "not found" (some resolvers take seconds to say so).
+const srvGrace = 750 * time.Millisecond
 
 // srvResolver is the DNS the transport pick uses; tests replace it.
 type srvResolver interface {
@@ -71,22 +76,83 @@ func pickSRVTransport(ctx context.Context, uri *sip.Uri) (livekit.SIPTransport, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, srvTimeout)
 	defer cancel()
-	for _, c := range srvChoices {
-		_, records, err := outboundDNS.LookupSRV(ctx, c.service, c.proto, uri.Host)
-		if err != nil || len(records) == 0 {
+	// The services are looked up at once, not in turn: a resolver slow to say "not found" for
+	// the preferred ones (UDP, TCP) must not use up the time before the one that exists (Webex
+	// lists only TLS).
+	type answer struct {
+		i       int
+		records []*net.SRV
+	}
+	dns := outboundDNS // read once, before the lookups start on their own goroutines
+	answers := make(chan answer, len(srvChoices))
+	for i, c := range srvChoices {
+		go func() {
+			_, records, err := dns.LookupSRV(ctx, c.service, c.proto, uri.Host)
+			if err != nil {
+				records = nil
+			}
+			answers <- answer{i, records}
+		}()
+	}
+	got := make([][]*net.SRV, len(srvChoices))
+	done := make([]bool, len(srvChoices))
+	var grace <-chan time.Time
+	// best is the most preferred service that is settled: everything before it answered empty.
+	best := func() (int, bool) {
+		for i := range srvChoices {
+			if !done[i] {
+				return -1, false
+			}
+			if len(got[i]) > 0 {
+				return i, true
+			}
+		}
+		return -1, true
+	}
+	pick := -1
+wait:
+	for pending := len(srvChoices); pending > 0; {
+		select {
+		case a := <-answers:
+			pending--
+			done[a.i], got[a.i] = true, a.records
+			if i, settled := best(); settled {
+				pick = i
+				break wait
+			}
+			if len(a.records) > 0 && grace == nil {
+				grace = time.After(srvGrace)
+			}
+		case <-grace:
+			break wait
+		case <-ctx.Done():
+			break wait
+		}
+	}
+	if pick < 0 {
+		// Out of time: take the most preferred service that answered.
+		for i := range srvChoices {
+			if len(got[i]) > 0 {
+				pick = i
+				break
+			}
+		}
+	}
+	for i := max(pick, 0); pick >= 0 && i < len(srvChoices); i++ {
+		if i != pick && len(got[i]) == 0 {
 			continue
 		}
 		// Sorted by priority, shuffled by weight within it: take the first that resolves.
-		for _, r := range records {
+		for _, r := range got[i] {
 			target := strings.TrimSuffix(r.Target, ".")
 			if target == "" || r.Port == 0 {
 				continue // "." is the service deliberately not offered
 			}
-			ips, err := outboundDNS.LookupNetIP(ctx, "ip4", target)
+			ips, err := dns.LookupNetIP(ctx, "ip4", target)
 			if err != nil || len(ips) == 0 {
 				continue
 			}
-			return c.transport, net.JoinHostPort(ips[0].Unmap().String(), strconv.Itoa(int(r.Port))), true
+			return srvChoices[i].transport, net.JoinHostPort(ips[0].Unmap().String(), strconv.Itoa(int(r.Port))), true
 		}
 	}
 	return 0, "", false

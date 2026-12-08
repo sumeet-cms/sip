@@ -19,7 +19,9 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,16 +32,29 @@ import (
 
 // fakeDNS answers SRV and address lookups from maps; anything else is not found.
 type fakeDNS struct {
-	srv     map[string][]*net.SRV // "_service._proto.name"
-	ips     map[string]string
+	srv map[string][]*net.SRV // "_service._proto.name"
+	ips map[string]string
+	// notFoundDelay is how long a lookup with no records takes to say so (or the context ends).
+	notFoundDelay time.Duration
+
+	mu      sync.Mutex
 	queries []string
 }
 
-func (f *fakeDNS) LookupSRV(_ context.Context, service, proto, name string) (string, []*net.SRV, error) {
+func (f *fakeDNS) LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error) {
 	key := "_" + service + "._" + proto + "." + name
+	f.mu.Lock()
 	f.queries = append(f.queries, key)
+	f.mu.Unlock()
 	if r, ok := f.srv[key]; ok {
 		return "", r, nil
+	}
+	if f.notFoundDelay > 0 {
+		select {
+		case <-time.After(f.notFoundDelay):
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		}
 	}
 	return "", nil, errors.New("no such host")
 }
@@ -54,7 +69,7 @@ func (f *fakeDNS) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, 
 // Every other test in the package dials without real DNS.
 func init() { outboundDNS = &fakeDNS{} }
 
-func withDNS(t *testing.T, f *fakeDNS) {
+func withDNS(t *testing.T, f srvResolver) {
 	t.Helper()
 	old := outboundDNS
 	outboundDNS = f
@@ -112,6 +127,54 @@ func TestPickSRVTransportTLSOnly(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, livekit.SIPTransport_SIP_TRANSPORT_TLS, tr)
 	assert.Equal(t, "198.51.100.7:5061", dest)
+}
+
+func TestPickSRVTransportSlowNotFound(t *testing.T) {
+	// A resolver that takes seconds to say UDP and TCP are not offered (seen on a cloud VM: 3 s
+	// each) must still reach Webex's TLS records, and soon after they answer.
+	f := &fakeDNS{
+		srv: map[string][]*net.SRV{
+			"_sips._tcp.meet1503.webex.com": {{Target: "ecccppr1.apac.pub.webex.com.", Port: 5061}},
+		},
+		ips:           map[string]string{"ecccppr1.apac.pub.webex.com": "150.253.221.10"},
+		notFoundDelay: 3 * time.Second,
+	}
+	withDNS(t, f)
+	start := time.Now()
+	tr, dest, ok := pickSRVTransport(context.Background(), srvURI(t, "sip:pr26408099904@meet1503.webex.com"))
+	require.True(t, ok)
+	assert.Equal(t, livekit.SIPTransport_SIP_TRANSPORT_TLS, tr)
+	assert.Equal(t, "150.253.221.10:5061", dest)
+	assert.Less(t, time.Since(start), srvGrace+500*time.Millisecond)
+}
+
+func TestPickSRVTransportPreferredWithinGrace(t *testing.T) {
+	// TCP answering a little after TLS is still taken over it.
+	f := &slowDNS{fakeDNS: fakeDNS{
+		srv: map[string][]*net.SRV{
+			"_sip._tcp.example.com":  {{Target: "sip.example.com.", Port: 5060}},
+			"_sips._tcp.example.com": {{Target: "sip.example.com.", Port: 5061}},
+		},
+		ips: map[string]string{"sip.example.com": "198.51.100.7"},
+	}, slow: map[string]time.Duration{"_sip._tcp.example.com": 200 * time.Millisecond}}
+	withDNS(t, f)
+	tr, dest, ok := pickSRVTransport(context.Background(), srvURI(t, "sip:room@example.com"))
+	require.True(t, ok)
+	assert.Equal(t, livekit.SIPTransport_SIP_TRANSPORT_TCP, tr)
+	assert.Equal(t, "198.51.100.7:5060", dest)
+}
+
+// slowDNS delays the answers of some services.
+type slowDNS struct {
+	fakeDNS
+	slow map[string]time.Duration
+}
+
+func (s *slowDNS) LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error) {
+	if d, ok := s.slow["_"+service+"._"+proto+"."+name]; ok {
+		time.Sleep(d)
+	}
+	return s.fakeDNS.LookupSRV(ctx, service, proto, name)
 }
 
 func TestPickSRVTransportSkips(t *testing.T) {
