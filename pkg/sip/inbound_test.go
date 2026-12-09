@@ -995,20 +995,23 @@ func TestInboundCallStatusCode(t *testing.T) {
 			}
 		}
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
+		// Answered (200 OK) without a subscription.
+		call, _ := st.CreateInboundCall(t)
 
-		call := newTestCall(st.TestUA, false)
-		req, localSDP, err := call.Invite(nil)
-		require.NoError(t, err)
-		call.SetLocalSDP(localSDP)
+		// Wait for the call to report itself active: that orders everything it did before
+		// answering (reading the handler included) before this test's cleanup swaps the handler.
+		require.Eventually(t, func() bool {
+			last := states.Last()
+			return last != nil && last.CallStatus == livekit.SIPCallStatus_SCS_ACTIVE
+		}, 5*time.Second, 10*time.Millisecond, "the answered call should be reported active")
 
-		tx, err := st.TestUA.Client.TransactionRequest(req)
-		require.NoError(t, err)
-		defer tx.Terminate()
-
-		res := getFinalResponseOrFail(t, ctx, tx)
-		require.Equal(t, sip.StatusCode(200), res.StatusCode, "the call is answered without a subscription")
+		// Hang up, so the call does not outlive the subtest.
+		resp := st.TestUA.TransactionRequest(t, call.NewRequest(sip.BYE), true)
+		require.Equal(t, sip.StatusCode(200), resp.StatusCode, "BYE should be accepted")
+		require.Eventually(t, func() bool {
+			last := states.Last()
+			return last != nil && last.EndedAtNs != 0
+		}, 5*time.Second, 10*time.Millisecond, "the ended call should be reported")
 	})
 
 	for _, tc := range []struct {
