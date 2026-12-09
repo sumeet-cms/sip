@@ -560,6 +560,8 @@ type Caller struct {
 	DisplayName string
 	// Host is set only for an outside caller: the host of its address, which is not ours.
 	Host string
+	// ContentSharing is set when the caller's account may share content (BFCP) into meetings.
+	ContentSharing bool
 }
 
 // External reports whether the caller is outside our domain (not a registered endpoint).
@@ -573,7 +575,7 @@ func (r *Registrar) AuthenticateCall(ctx context.Context, req *sip.Request, tx s
 	if !ok {
 		return Caller{}, false
 	}
-	c := Caller{Extension: auth.result.Extension, DisplayName: auth.result.DisplayName}
+	c := Caller{Extension: auth.result.Extension, DisplayName: auth.result.DisplayName, ContentSharing: auth.result.ContentSharing}
 	if c.Extension == "" && auth.result.AcceptAnyResponse {
 		// Without an account service, the caller is the address it calls from, matching
 		// the address it registered (see HandleRegister).

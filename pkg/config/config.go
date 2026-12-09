@@ -219,6 +219,55 @@ type VideoConfig struct {
 	// Adaptation adapts each endpoint's video to its network: bitrate first, then resolution, from
 	// packet loss, TMMBR/REMB and H.245 flow control. Default true.
 	Adaptation *bool `yaml:"adaptation"`
+	// Content configures content sharing (presentation) from SIP endpoints.
+	Content VideoContentConfig `yaml:"content"`
+}
+
+// VideoContentConfig configures content sharing: an endpoint's presentation (a second,
+// a=content:slides video stream, under BFCP floor control, RFC 4582/8855/8856) published into
+// the meeting as a screen share. Only registered endpoints whose account has content_sharing
+// get it; for everyone else the presentation stream is declined, as when this is off.
+type VideoContentConfig struct {
+	// Enabled turns content sharing on, for the accounts that have it. Default false.
+	Enabled bool `yaml:"enabled"`
+	// Transports is the BFCP transports we accept: "udp" and "tcp". Default both. Poly
+	// endpoints prefer UDP; Cisco ones TCP.
+	Transports []string `yaml:"transports"`
+	// MaxBitrateKbps is the most content bitrate we ask endpoints to send. Default 1536.
+	MaxBitrateKbps int `yaml:"max_bitrate_kbps"`
+}
+
+// BFCP transports for VideoContentConfig.Transports.
+const (
+	BFCPTransportUDP = "udp"
+	BFCPTransportTCP = "tcp"
+)
+
+func (c *VideoContentConfig) applyDefaults() error {
+	seen := make(map[string]bool)
+	for i, t := range c.Transports {
+		t = strings.ToLower(strings.TrimSpace(t))
+		switch t {
+		case BFCPTransportUDP, BFCPTransportTCP:
+		default:
+			return fmt.Errorf("video.content.transports: unknown transport %q (want udp or tcp)", t)
+		}
+		if seen[t] {
+			return fmt.Errorf("video.content.transports: %q listed twice", t)
+		}
+		seen[t] = true
+		c.Transports[i] = t
+	}
+	if len(c.Transports) == 0 {
+		c.Transports = []string{BFCPTransportUDP, BFCPTransportTCP}
+	}
+	if c.MaxBitrateKbps < 0 {
+		return fmt.Errorf("video.content.max_bitrate_kbps: %d is negative", c.MaxBitrateKbps)
+	}
+	if c.MaxBitrateKbps == 0 {
+		c.MaxBitrateKbps = 1536
+	}
+	return nil
 }
 
 // Video codec names for VideoConfig.Codecs.
@@ -270,7 +319,7 @@ func (v *VideoConfig) applyDefaults() error {
 	if v.Composite.Max1080pOutputs == 0 {
 		v.Composite.Max1080pOutputs = 2
 	}
-	return nil
+	return v.Content.applyDefaults()
 }
 
 // VideoCompositeConfig configures composed (grid) video.
@@ -705,3 +754,5 @@ func GetLocalIP() (netip.Addr, error) {
 
 // ApplyDefaultsForTest fills registrar defaults as Init would, without the rest of Init.
 func (r *RegistrarConfig) ApplyDefaultsForTest() error { return r.applyDefaults() }
+
+func (c *VideoContentConfig) ApplyDefaultsForTest() error { return c.applyDefaults() }

@@ -525,6 +525,15 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 			p.video = vp
 		}
 	}
+	if p.video != nil && opts.Video.Content != nil {
+		cp, err := newContentPort(log, opts)
+		if err != nil {
+			// Content is optional too: its streams are declined.
+			log.Warnw("cannot allocate content port, continuing without content sharing", err)
+		} else {
+			p.content = cp
+		}
+	}
 
 	p.port.startDiscarding()
 	p.timeoutInitial.Store(&opts.MediaTimeoutInitial)
@@ -558,6 +567,7 @@ type mediaPort struct {
 	encryption       sdp.Encryption
 	localCrypto      []srtp.Profile // our SRTP material, generated once per port
 	video            *videoPort     // nil if video is disabled
+	content          *contentPort   // nil without content sharing
 
 	mu         sync.RWMutex
 	pipeline   *mediaPortPipeline
@@ -738,6 +748,9 @@ func (p *mediaPort) Close() {
 		if p.video != nil {
 			p.video.Close()
 		}
+		if p.content != nil {
+			p.content.Close()
+		}
 
 		logError("audioIn", p.audioIn.Close())   // Propagate Close() to onwards to room
 		logError("dtmfIn", p.dtmfIn.Close())     // Propagate Close() to onwards to room
@@ -834,10 +847,27 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	p.mu.RUnlock()
 	p.reportPeerCodecs(offer.MediaDesc, isReinvite)
 	opts := []sdp.NegotiationOption{sdp.WithLocalProfiles(p.localCrypto)}
-	var videoConf *VideoConfig
+	var (
+		videoConf *VideoConfig
+		content   *contentAnswer
+	)
+	if p.content != nil {
+		// A presentation stream (a=content:slides) and the BFCP line of its floor are accepted
+		// together, or both declined.
+		content = p.content.prepare(&offer.SDP, p.encryption)
+	}
 	if p.video != nil {
-		// Accept the first camera video stream; presentation (a=content:slides), BFCP and others get port 0.
-		opts = append(opts, sdp.WithMediaAnswerer(func(_ int, m *psdp.MediaDescription) *psdp.MediaDescription {
+		// Accept the first camera video stream; presentation (a=content:slides), BFCP and others get
+		// port 0, unless content sharing accepted them above.
+		opts = append(opts, sdp.WithMediaAnswerer(func(i int, m *psdp.MediaDescription) *psdp.MediaDescription {
+			if content != nil {
+				switch i {
+				case content.pair.slides:
+					return content.slides
+				case content.pair.bfcp:
+					return content.bfcp
+				}
+			}
 			if videoConf != nil || !isMainVideo(m) {
 				return nil
 			}
@@ -860,6 +890,12 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 		return nil, err
 	}
 	p.startVideo(videoConf)
+	if p.content != nil {
+		if videoConf == nil && !p.video.started() {
+			content = nil // no presentation without the main video
+		}
+		p.content.apply(content)
+	}
 	return answerData, nil
 }
 
@@ -966,6 +1002,11 @@ func (p *mediaPort) startVideo(conf *VideoConfig) {
 	if err := p.video.start(conf); err != nil {
 		p.log.Warnw("cannot start video, continuing audio-only", err)
 	}
+}
+
+// Content returns the call's content sharing, or nil if it is off for the call.
+func (p *mediaPort) Content() *contentPort {
+	return p.content
 }
 
 func (p *mediaPort) Video() VideoPort {

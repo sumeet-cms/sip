@@ -66,6 +66,10 @@ type AuthResult struct {
 	// Stale is set when the lookup service could not be reached and this is the account's
 	// last successful answer.
 	Stale bool
+	// ContentSharing lets the account's endpoints share content (a presentation: BFCP and a
+	// second, a=content:slides, video stream) into meetings. Off unless the account service
+	// turns it on.
+	ContentSharing bool
 }
 
 // Authenticator looks up accounts.
@@ -167,6 +171,8 @@ type lookupResponse struct {
 	HA1MD5      string `json:"ha1_md5"`
 	HA1SHA256   string `json:"ha1_sha256"`
 	Password    string `json:"password"`
+	// ContentSharing is optional: absent means false.
+	ContentSharing bool `json:"content_sharing"`
 }
 
 // staleKey separates SIP and H.323 answers: only H.323 ones carry the password.
@@ -239,6 +245,8 @@ func (a *httpAuth) lookup(ctx context.Context, req AuthRequest) (AuthResult, err
 			HA1MD5:      strings.ToLower(lr.HA1MD5),
 			HA1SHA256:   strings.ToLower(lr.HA1SHA256),
 			Password:    lr.Password,
+
+			ContentSharing: lr.ContentSharing,
 		}, nil
 	case http.StatusNotFound:
 		if jsonErr == nil && lr.Allowed != nil && !*lr.Allowed {

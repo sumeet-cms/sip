@@ -605,6 +605,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	// (a meeting) takes the usual trunk and dispatch rule path below.
 	var pbx *pbxCall
 	registeredCaller := false
+	contentAllowed := false
 	if cm.registrar != nil && (cm.registrar.IsOurDomain(from.Host) || cm.registrar.IsRegisteredSource(ctx, from.User, req)) {
 		caller, ok := cm.registrar.AuthenticateCall(ctx, req, tx)
 		if !ok {
@@ -612,6 +613,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return psrpc.NewErrorf(psrpc.PermissionDenied, "registered endpoint not authenticated")
 		}
 		registeredCaller = true
+		contentAllowed = caller.ContentSharing && !caller.External()
 		log = log.WithValues("callerExtension", caller.Extension)
 		cc.log = log
 		// Route by the Request-URI (RFC 3261 §16), and only to extensions of our domain.
@@ -803,6 +805,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	}
 
 	call = cm.newInboundCall(ctx, tid, log, cmon, cc, callInfo, state, nil)
+	call.contentAllowed = contentAllowed
 	cc.SetCall(call)
 	call.joinDur = joinDur
 	return call.handleInvite(call.ctx, req, r.TrunkID, cm.conf)
@@ -995,7 +998,8 @@ func (cm *callManager) HandleNotify(log *slog.Logger, req *sip.Request, tx sip.S
 }
 
 type inboundCall struct {
-	video             callVideo // connects negotiated video to the room
+	video             callVideo   // connects negotiated video to the room
+	content           callContent // publishes the endpoint's presentation while it shares
 	cm                *callManager
 	tid               traceid.ID
 	logPtr            atomic.Pointer[logger.Logger]
@@ -1026,6 +1030,8 @@ type inboundCall struct {
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
+	// contentAllowed is set for a registered endpoint whose account may share content (BFCP).
+	contentAllowed bool
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -1641,7 +1647,7 @@ func (c *inboundCall) createMediaPort(mconf *sipMediaConfig, conf *config.Config
 		Encryption:           mconf.Encryption,
 		DTMFAudio:            conf.AudioDTMF,
 		DropAudioDuringDTMF:  mconf.DropAudioDuringDTMF,
-		Video:                videoOptions(conf, featureFlags),
+		Video:                withContent(videoOptions(conf, featureFlags), conf, c.contentAllowed),
 	}, RoomSampleRate)
 	if err != nil {
 		return err
@@ -2135,6 +2141,7 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 
 func (c *inboundCall) closeMedia() {
 	c.video.close()
+	c.content.close()
 	c.lkRoom.Close()
 	c.mmu.Lock()
 	defer c.mmu.Unlock()
@@ -2225,6 +2232,7 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 		old.Close() // Can be pinDTMFWriter
 	}
 	c.video.connect(c.log(), c.media, c.lkRoom, c.infoKeyframe)
+	c.content.connect(c.log(), c.media, c.lkRoom)
 	return nil
 }
 

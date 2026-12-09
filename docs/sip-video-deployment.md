@@ -58,7 +58,9 @@ Standards and endpoint behaviour supported:
 - **Keyframe requests:** PLI and FIR (RFC 4585, RFC 5104), plus SIP INFO fast update for legacy Polycom and Tandberg.
 - **Bandwidth:** `b=AS` / `b=TIAS` are sent and honoured.
 - **SRTP:** SDES keys per m-line.
-- **Presentation:** slides (`a=content:slides`) and BFCP are **declined** (port 0), so calls continue with main video only.
+- **Presentation:** off by default: slides (`a=content:slides`) and BFCP are **declined** (port 0), so calls continue
+  with main video only. With `video.content.enabled`, registered endpoints whose account has `content_sharing`
+  can share content into the meeting (BFCP over UDP or TCP, RFC 8855/8856); see section 4.4.
 
 ---
 
@@ -189,6 +191,9 @@ video:
 | `video.composite.max_1080p_outputs` | `2` | With a 1920×1080 composite, the most endpoints a node sends the grid to at 1080p at once; further ones get 720p. Negative: none. It guards CPU-only nodes. |
 | `video.composite.fps` | `15` | Frame rate of the grid. |
 | `video.composite.max_tiles` | `9` | Most tiles in the grid (at least 2). Every SIP/H.323 endpoint and WebRTC user gets a tile, camera on or off; agents get one only with a camera on. Each tile shows the participant's name at the bottom left; a tile whose camera is off shows their initials in the centre. With more participants than tiles, the last tile shows "+N" and the others go to the most recent speakers: someone without a tile who speaks takes, in place, the tile of whoever spoke least recently (at most one swap every 2 s). Cameras of participants without a tile aren't decoded. |
+| `video.content.enabled` | `false` | Content sharing from registered SIP endpoints whose account has `content_sharing` (section 4.4). Everyone else's presentation stream is declined, as when this is off. |
+| `video.content.transports` | `[udp, tcp]` | BFCP transports accepted. Poly endpoints prefer UDP, Cisco ones TCP. TLS/DTLS BFCP is not supported. |
+| `video.content.max_bitrate_kbps` | `1536` | The most content bitrate we ask the endpoint to send (`b=AS` / `b=TIAS` on the slides line). |
 | `video.composite.hw_accel` | `auto` | `auto` uses VA-API (if `/dev/dri/renderD128` exists) or NVENC (if the plugin loads), otherwise x264. `none` forces software. Mode-0 endpoints always use x264, since hardware encoders can't limit slice size. |
 
 ### 4.3 Per-call switch: the `sip.video` feature flag
@@ -200,6 +205,32 @@ setting them, so **in a self-hosted deployment `video.enabled` is the on/off swi
 To serve audio-only and video trunks differently, run two SIP deployments with different configs, and point
 each trunk's SIP traffic at the matching deployment.
 
+### 4.4 Content sharing (BFCP), per account
+
+An endpoint's presentation (laptop on HDMI, the Share button) can be published into the meeting as a **screen
+share**. It is enabled per account, so only selected endpoints get it:
+
+1. Set `video.enabled: true` and `video.content.enabled: true`.
+2. Have the account lookup (section 12.3) answer `"content_sharing": true` for the accounts that may share. A
+   missing field means off. The lookup runs on every call (the INVITE is authenticated), so a change applies
+   to the next call.
+
+Only **registered SIP endpoints calling a meeting** get it. Unregistered and trunk callers, calls between
+extensions, outbound calls and H.323 calls (H.239) are declined.
+
+On a call:
+- The endpoint offers a second video line (`a=content:slides`, `a=label:N`) and a BFCP line
+  (`m=application … UDP/BFCP` or `TCP/BFCP`, `a=floorid:F mstrm:N`). We answer the slides line `recvonly`
+  and the BFCP line as floor control server (`a=floorctrl:s-only`; `a=setup:passive` over TCP). If either is
+  missing, unpaired, server-only or uses an unsupported transport, both are declined.
+- When the endpoint asks for the floor, it is granted at once; we ask for a keyframe and publish the stream as
+  `<identity> content`, source `SCREEN_SHARE`, without transcoding (H.264 only).
+- It is unpublished when the endpoint releases the floor, closes the BFCP TCP connection, says Goodbye,
+  removes the lines in a re-INVITE, or hangs up.
+
+Logs: `content sharing negotiated`, `floor granted`, `endpoint started sharing content`,
+`endpoint stopped sharing content`; `declining content sharing` gives the reason when it is refused.
+
 ---
 
 ## 5. Network and ports
@@ -210,7 +241,8 @@ each trunk's SIP traffic at the matching deployment.
 |---|---|---|
 | 5060 | UDP + TCP | SIP signaling (`sip_port`) |
 | 5061 | TCP | SIP over TLS (`tls.port`), if used |
-| 10000–20000 | UDP | RTP and RTCP for audio and video (`rtp_port`) |
+| 10000–20000 | UDP | RTP and RTCP for audio and video (`rtp_port`); BFCP over UDP, with content sharing |
+| 10000–20000 | TCP | BFCP over TCP (`rtp_port` range), with content sharing over TCP |
 | 1719 | UDP | H.323 gatekeeper RAS (`registrar.h323.ras_port`), if enabled |
 | 1720 | TCP | H.323 call signalling (`registrar.h323.call_port`), if enabled |
 | 1718 | UDP (multicast 224.0.1.41) | H.323 gatekeeper discovery, if `multicast_discovery` |
@@ -593,7 +625,8 @@ Set `logging.level: debug` to also see keyframe requests (`requested keyframe`),
    Each side should see the other within about 1–2 seconds. If either side stays black, look for
    `requested keyframe` in debug logs and check that UDP reaches the RTP range.
 3. **Cisco/Poly.** Call from the room system. Check `video started` for `fir=true` and `rtcpMux=false` (Cisco CE).
-   The slides and BFCP lines should be answered with port 0.
+   The slides and BFCP lines should be answered with port 0, unless content sharing is on for the account.
+   With it on, press Share on the endpoint: the room should show a screen share named `<identity> content`.
 4. **Grid.** With `layout: grid` and three browsers in a room, the endpoint should see a 2×2 grid. Calls from
    other endpoints in the same room share one `video mixer encoder started` line per group.
 
@@ -1058,8 +1091,11 @@ resolution change in the middle of the call (closing and reopening the channel) 
 These are not done yet, so plan around them:
 
 - **Tested with a Poly Studio X30** and browsers in LiveKit Meet. Cisco endpoints have not been tested yet.
-- **Presentation (BFCP, slides)** is declined. A screen share in the room replaces the main video sent to SIP
-  endpoints; endpoints' own content shares don't reach the room.
+- **Presentation (BFCP, slides)** reaches the room only from registered SIP endpoints with `content_sharing`
+  (section 4.4), not from H.323 (H.239). The other direction is not done: a screen share in the room replaces
+  the main video sent to SIP endpoints, rather than going on their slides line. With the grid (layout `grid`,
+  or `auto` with 3 or more people), the sharing endpoint also gets its own share back as main video, since
+  every endpoint gets the same grid.
 - **Session timers (RFC 4028)** are not implemented. We never advertise them, which the RFC allows, and CUCM then
   doesn't require refreshes. `UPDATE` requests are not handled.
 - **Mid-call codec, crypto or rtcp-mux changes** in a re-INVITE are ignored; the original video stream continues.

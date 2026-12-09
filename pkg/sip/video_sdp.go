@@ -74,6 +74,17 @@ type VideoOptions struct {
 	Adaptation bool
 	// Max1080pOutputs caps the 1080p grid encodes of a node (negative: none).
 	Max1080pOutputs int
+	// Content, when set, accepts the peer's presentation stream (a=content:slides) with its BFCP
+	// floor control, and publishes it to the room as a screen share. Nil declines both lines.
+	Content *ContentOptions
+}
+
+// ContentOptions enables content sharing (BFCP and a presentation video stream) on a call.
+type ContentOptions struct {
+	// MaxBitrateKbps is the most content bitrate we ask the peer to send (b=AS / b=TIAS).
+	MaxBitrateKbps int
+	// UDP and TCP are the BFCP transports we accept.
+	UDP, TCP bool
 }
 
 // H264Profile is a class of H.264 profiles, as far as decoding goes: Constrained Baseline streams

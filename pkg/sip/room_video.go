@@ -40,9 +40,10 @@ var h264TrackCodec = webrtc.RTPCodecCapability{
 	SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" + defaultProfileLevelID,
 }
 
-// NewVideoTrack publishes the SIP endpoint's camera video into the room, without transcoding.
-// onKeyframe is called when room subscribers ask for a keyframe (PLI or FIR from the SFU).
-func (r *Room) NewVideoTrack(onKeyframe func()) (VideoWriter, error) {
+// NewVideoTrack publishes a SIP endpoint's video into the room, without transcoding: its camera
+// (TrackSource_CAMERA) or its presentation (TrackSource_SCREEN_SHARE). onKeyframe is called when
+// room subscribers ask for a keyframe (PLI or FIR from the SFU).
+func (r *Room) NewVideoTrack(source livekit.TrackSource, onKeyframe func()) (VideoWriter, error) {
 	track, err := lksdk.NewLocalTrack(h264TrackCodec, lksdk.WithRTCPHandler(func(p rtcp.Packet) {
 		switch p.(type) {
 		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
@@ -59,14 +60,18 @@ func (r *Room) NewVideoTrack(onKeyframe func()) (VideoWriter, error) {
 		return nil, errRoomClosed
 	}
 	p := room.LocalParticipant
+	name := p.Identity() + " video"
+	if source == livekit.TrackSource_SCREEN_SHARE {
+		name = p.Identity() + " content"
+	}
 	pub, err := p.PublishTrack(track, &lksdk.TrackPublicationOptions{
-		Name:   p.Identity() + " video",
-		Source: livekit.TrackSource_CAMERA,
+		Name:   name,
+		Source: source,
 	})
 	if err != nil {
 		return nil, err
 	}
-	r.log.Infow("published SIP video track", "trackID", pub.SID())
+	r.log.Infow("published SIP video track", "trackID", pub.SID(), "source", source.String())
 	return &videoTrackWriter{log: r.log, track: track, lp: p, sid: pub.SID()}, nil
 }
 
@@ -135,9 +140,31 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 	}
 }
 
+// withContent turns on content sharing in o when the config enables it and the caller's account
+// allows it (allowed). It returns o, which may be nil (audio only).
+func withContent(o *VideoOptions, conf *config.Config, allowed bool) *VideoOptions {
+	if o == nil || !allowed || !conf.Video.Content.Enabled {
+		return o
+	}
+	c := &ContentOptions{MaxBitrateKbps: conf.Video.Content.MaxBitrateKbps}
+	for _, t := range conf.Video.Content.Transports {
+		switch t {
+		case config.BFCPTransportUDP:
+			c.UDP = true
+		case config.BFCPTransportTCP:
+			c.TCP = true
+		}
+	}
+	if !c.UDP && !c.TCP {
+		return o
+	}
+	o.Content = c
+	return o
+}
+
 // videoPublisher is a room that can publish SIP video and send room video to SIP. *Room implements it.
 type videoPublisher interface {
-	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
+	NewVideoTrack(source livekit.TrackSource, onKeyframe func()) (VideoWriter, error)
 	SetVideoOutput(out videoRTPWriter, s videoOutSettings) *roomVideoOut
 	videoHubTarget() (videoHubTarget, bool)
 	// localIdentity is the call's participant identity.
@@ -233,7 +260,7 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 	v.SetSignalingKeyframeRequest(infoKeyframe)
 	conf := v.Config()
 	if conf.PeerSends() {
-		w, err := pub.NewVideoTrack(v.RequestKeyframe)
+		w, err := pub.NewVideoTrack(livekit.TrackSource_CAMERA, v.RequestKeyframe)
 		if err != nil {
 			log.Warnw("cannot publish SIP video", err)
 		} else if old := v.WriteInboundVideoTo(w); old != nil {

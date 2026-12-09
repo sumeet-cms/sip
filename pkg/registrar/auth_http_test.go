@@ -44,12 +44,13 @@ type fakeAPI struct {
 	mu       sync.Mutex
 	accounts map[string]string
 	broken   map[string]bool // stored password cannot be decrypted: 503
+	content  map[string]bool // accounts with content_sharing
 	status   int             // when non-zero, every request gets it (an outage, a bad token)
 	reqs     []lookupRequest
 }
 
 func newFakeAPI(t *testing.T, accounts map[string]string) *fakeAPI {
-	f := &fakeAPI{t: t, accounts: accounts, broken: map[string]bool{}}
+	f := &fakeAPI{t: t, accounts: accounts, broken: map[string]bool{}, content: map[string]bool{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -95,6 +96,9 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		"ha1_md5": strings.ToUpper(hexHash(m)), "ha1_sha256": hexHash(s)}
 	if req.Method == "RRQ" {
 		resp["password"] = pw
+	}
+	if f.content[req.Username] {
+		resp["content_sharing"] = true
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -160,6 +164,27 @@ func TestHTTPAuthLookup(t *testing.T) {
 	f.set(func(f *fakeAPI) { f.status = http.StatusNotFound })
 	_, err = a.Lookup(ctx, AuthRequest{Username: "7777", Realm: "meet.example.local", Method: "REGISTER"})
 	assert.ErrorContains(t, err, "DAAKIA_ONPREM")
+}
+
+// content_sharing is per account, absent meaning off, and kept in a stale answer.
+func TestHTTPAuthContentSharing(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeAPI(t, map[string]string{"1001": "pw", "1002": "pw2"})
+	f.content["1001"] = true
+	a := newTestHTTPAuth(t, f)
+
+	res, err := a.Lookup(ctx, AuthRequest{Username: "1001", Realm: "r", Method: "INVITE"})
+	require.NoError(t, err)
+	assert.True(t, res.ContentSharing)
+	res, err = a.Lookup(ctx, AuthRequest{Username: "1002", Realm: "r", Method: "INVITE"})
+	require.NoError(t, err)
+	assert.False(t, res.ContentSharing, "absent means off")
+
+	f.set(func(f *fakeAPI) { f.status = http.StatusBadGateway })
+	res, err = a.Lookup(ctx, AuthRequest{Username: "1001", Realm: "r", Method: "INVITE"})
+	require.NoError(t, err)
+	assert.True(t, res.Stale)
+	assert.True(t, res.ContentSharing)
 }
 
 // While the API server cannot be reached, an account's last answer is used for StaleTTL.
