@@ -42,6 +42,7 @@ const (
 	videoPTMode0     = 97  // Constrained Baseline, packetization mode 0
 	videoPTHighMode1 = 98  // High, packetization mode 1
 	videoPTMainMode1 = 100 // Main, packetization mode 1
+	videoPTSVCMode1  = 102 // H264-SVC (RFC 6190), packetization mode 1
 	// Constrained Baseline, level 3.1: the profile browsers and LiveKit use by default (RFC 6184 §8.1).
 	defaultProfileLevelID = "42e01f"
 
@@ -83,6 +84,9 @@ const (
 	H264ProfileHigh     H264Profile = "h264-high"
 	H264ProfileMain     H264Profile = "h264-main"
 	H264ProfileBaseline H264Profile = "h264-baseline"
+	// H264ProfileSVC accepts H.264 SVC (RFC 6190 "H264-SVC"). It is not a decoder class: only the
+	// AVC base layer is used, and an SVC format's ProfileClass is its base layer's.
+	H264ProfileSVC H264Profile = "h264-svc"
 )
 
 var defaultVideoCodecs = []H264Profile{H264ProfileHigh, H264ProfileMain, H264ProfileBaseline}
@@ -156,6 +160,18 @@ type H264Params struct {
 	MaxFS              int
 	MaxBR              int // kbps (in units of 1000 bits/s for Baseline, RFC 6184)
 	SPropParameterSets [][]byte
+	// SVC marks an RFC 6190 H264-SVC payload type. Its profile-level-id names an SVC profile.
+	SVC bool
+	// MSTMode is RFC 6190's mst-mode: set when the layers are split over several RTP sessions.
+	MSTMode string
+}
+
+// encodingName is the rtpmap encoding name of the format.
+func (p H264Params) encodingName() string {
+	if p.SVC {
+		return "H264-SVC"
+	}
+	return "H264"
 }
 
 // Profile returns profile_idc and the constraint flags byte.
@@ -185,6 +201,10 @@ func (p H264Params) IsBaselineCompatible() bool {
 	switch idc {
 	case 0x42:
 		return true
+	case 0x53:
+		// Scalable Baseline (and Scalable Constrained Baseline): the base layer is Constrained
+		// Baseline (H.264 G.10.1.1), and that is all we use or send.
+		return true
 	case 0x4d:
 		return cons&0x80 != 0
 	case 0x58:
@@ -203,7 +223,9 @@ func (p H264Params) ProfileClass() H264Profile {
 	case 0x4d, 0x58: // Main; Extended (rare) is closest to it
 		return H264ProfileMain
 	}
-	return H264ProfileHigh // 0x64 High and the High 10/4:2:2/4:4:4 family
+	// 0x64 High and the High 10/4:2:2/4:4:4 family; 0x56 Scalable High, whose base layer is High
+	// (Scalable Constrained High's is Constrained High, which a High decoder takes too).
+	return H264ProfileHigh
 }
 
 // decodes reports whether a decoder for profile class p decodes a stream of class stream:
@@ -228,6 +250,8 @@ func profileLevelID(p H264Profile, level byte) string {
 		return fmt.Sprintf("6400%02x", level)
 	case H264ProfileMain:
 		return fmt.Sprintf("4d00%02x", level)
+	case H264ProfileSVC:
+		return fmt.Sprintf("5600%02x", level) // Scalable High: we decode a High base layer
 	}
 	return fmt.Sprintf("42e0%02x", level)
 }
@@ -254,6 +278,8 @@ func parseH264Fmtp(s string) H264Params {
 			p.MaxFS, _ = strconv.Atoi(v)
 		case "max-br":
 			p.MaxBR, _ = strconv.Atoi(v)
+		case "mst-mode":
+			p.MSTMode = strings.ToUpper(v)
 		case "sprop-parameter-sets":
 			for _, ps := range strings.Split(v, ",") {
 				if b, err := base64.StdEncoding.DecodeString(ps); err == nil && len(b) > 0 {
@@ -372,7 +398,7 @@ func parseVideoMedia(sess *psdp.SessionDescription, m *psdp.MediaDescription) (*
 			pt, enc, _ := strings.Cut(a.Value, " ")
 			name, rate, _ := strings.Cut(enc, "/")
 			if rate == strconv.Itoa(h264ClockRate) {
-				names[pt] = strings.ToUpper(name)
+				names[pt] = strings.ToUpper(strings.TrimSpace(name))
 			}
 		case "fmtp":
 			pt, params, _ := strings.Cut(a.Value, " ")
@@ -396,14 +422,17 @@ func parseVideoMedia(sess *psdp.SessionDescription, m *psdp.MediaDescription) (*
 		}
 	}
 	for _, f := range m.MediaName.Formats {
-		if names[f] != "H264" {
+		svc := names[f] == "H264-SVC"
+		if names[f] != "H264" && !svc {
 			continue
 		}
 		pt, err := strconv.Atoi(f)
 		if err != nil || pt < 0 || pt > 127 {
 			continue
 		}
-		v.formats = append(v.formats, h264Format{pt: uint8(pt), params: parseH264Fmtp(fmtps[f])})
+		params := parseH264Fmtp(fmtps[f])
+		params.SVC = svc
+		v.formats = append(v.formats, h264Format{pt: uint8(pt), params: params})
 	}
 	v.bitrate = mediaBitrate(sess, m)
 
@@ -453,16 +482,30 @@ func (v *videoMedia) feedbackFor(pt uint8) VideoFeedback {
 // Packetization mode 1 goes first (Cisco and Poly offer both; only mode 1 can take forwarded room
 // video); mode 2 is not supported. Then the profile's place in prefs; a profile not in prefs is not
 // accepted. Then the peer's own order.
+// H264-SVC is taken only with H264ProfileSVC in prefs, and below every plain H.264 format: we use
+// only its base layer, so plain H.264 is never worse. Multi-session SVC (mst-mode) is not taken.
 func selectH264(formats []h264Format, prefs []H264Profile) (h264Format, bool) {
 	if len(prefs) == 0 {
 		prefs = defaultVideoCodecs
 	}
 	score := func(f h264Format) int {
+		if f.params.SVC {
+			if !slices.Contains(prefs, H264ProfileSVC) || f.params.MSTMode != "" {
+				return -1
+			}
+			switch f.params.PacketizationMode {
+			case 1:
+				return 1
+			case 0:
+				return 0
+			}
+			return -1
+		}
 		rank := slices.Index(prefs, f.params.ProfileClass())
 		if rank < 0 {
 			return -1
 		}
-		s := len(prefs) - rank // 1..len(prefs)
+		s := len(prefs) - rank + 2 // 3..len(prefs)+2: above any SVC format
 		switch f.params.PacketizationMode {
 		case 1:
 			s += 2 * len(prefs)
@@ -493,11 +536,18 @@ func offeredFormats(opts *VideoOptions) []h264Format {
 			pt = videoPTHighMode1
 		case H264ProfileMain:
 			pt = videoPTMainMode1
+		case H264ProfileSVC:
+			continue // last, below
 		}
 		out = append(out, h264Format{pt: pt, params: H264Params{ProfileLevelID: profileLevelID(p, lim.Level), PacketizationMode: 1}})
 	}
 	if slices.Contains(opts.codecs(), H264ProfileBaseline) {
 		out = append(out, h264Format{pt: videoPTMode0, params: H264Params{ProfileLevelID: profileLevelID(H264ProfileBaseline, lim.Level), PacketizationMode: 0}})
+	}
+	if slices.Contains(opts.codecs(), H264ProfileSVC) {
+		// We receive the SVC stream's base layer (decoded as High at most) and send plain AVC on
+		// it, which every SVC decoder takes (RFC 6190 §1.1: an AVC stream is a valid SVC base layer).
+		out = append(out, h264Format{pt: videoPTSVCMode1, params: H264Params{ProfileLevelID: profileLevelID(H264ProfileSVC, lim.Level), PacketizationMode: 1, SVC: true}})
 	}
 	return out
 }
@@ -550,10 +600,10 @@ func bandwidthLines(kbps int) []psdp.Bandwidth {
 	}
 }
 
-func h264Attributes(pt uint8, params string, fb VideoFeedback) []psdp.Attribute {
+func h264Attributes(pt uint8, name, params string, fb VideoFeedback) []psdp.Attribute {
 	spt := strconv.Itoa(int(pt))
 	attrs := []psdp.Attribute{
-		{Key: "rtpmap", Value: spt + " H264/90000"},
+		{Key: "rtpmap", Value: spt + " " + name + "/90000"},
 		{Key: "fmtp", Value: spt + " " + params},
 	}
 	if fb.FIR {
@@ -586,7 +636,7 @@ func buildVideoOffer(port int, opts *VideoOptions, crypto []srtp.Profile) *psdp.
 	for _, f := range offeredFormats(opts) {
 		params := fmt.Sprintf("profile-level-id=%s;level-asymmetry-allowed=1;max-mbps=%d;max-fs=%d;packetization-mode=%d",
 			f.params.ProfileLevelID, lim.MaxMBPS, lim.MaxFS, f.params.PacketizationMode)
-		attrs = append(attrs, h264Attributes(f.pt, params, ourFeedback)...)
+		attrs = append(attrs, h264Attributes(f.pt, f.params.encodingName(), params, ourFeedback)...)
 		formats = append(formats, strconv.Itoa(int(f.pt)))
 	}
 	attrs = append(attrs, psdp.Attribute{Key: "rtcp-mux"})
@@ -654,7 +704,7 @@ func answerVideo(sess *psdp.SessionDescription, m *psdp.MediaDescription, port i
 	// offered 1080p sends 720p.
 	lim := opts.limits()
 	params += fmt.Sprintf(";max-mbps=%d;max-fs=%d", lim.MaxMBPS, lim.MaxFS)
-	attrs := h264Attributes(f.pt, params, fb)
+	attrs := h264Attributes(f.pt, f.params.encodingName(), params, fb)
 	if v.rtcpMux {
 		attrs = append(attrs, psdp.Attribute{Key: "rtcp-mux"})
 	}
@@ -721,12 +771,13 @@ func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, o
 		}
 		altPT = videoPTMode1
 		for _, o := range offered {
-			if o.params.PacketizationMode == f.params.PacketizationMode && o.params.ProfileClass() == f.params.ProfileClass() {
+			if o.params.SVC == f.params.SVC && o.params.PacketizationMode == f.params.PacketizationMode &&
+				(f.params.SVC || o.params.ProfileClass() == f.params.ProfileClass()) {
 				altPT = o.pt
 				break
 			}
 		}
-		if f.params.PacketizationMode == 0 {
+		if f.params.PacketizationMode == 0 && !f.params.SVC {
 			altPT = videoPTMode0
 		}
 	}

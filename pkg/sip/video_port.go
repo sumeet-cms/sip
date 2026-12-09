@@ -305,11 +305,18 @@ func (v *videoPort) start(conf *VideoConfig) error {
 		v.repair = newVideoRepair(v.log, v.mixerConfig(), v.opts.bitrateKbps())
 	}
 	v.wg.Add(1)
-	go v.readLoop(rtpIn, decrypt, conf.receivePT(), conf.AltReceivePayloadType, newH264Passthrough(conf.Params.SPropParameterSets), v.repair)
+	var svc *svcFilter
+	if conf.Params.SVC {
+		// Only the AVC base layer goes on. The bitrate limits we send (TMMBR, H.245 flow control)
+		// still cap the whole SVC stream, of which the base layer is a part.
+		svc = newSVCFilter()
+	}
+	go v.readLoop(rtpIn, decrypt, conf.receivePT(), conf.AltReceivePayloadType, newH264Passthrough(conf.Params.SPropParameterSets), v.repair, svc)
 
 	v.log.Infow("video started",
 		"payloadType", conf.PayloadType,
 		"profileLevelID", conf.Params.ProfileLevelID,
+		"svc", conf.Params.SVC,
 		"packetizationMode", conf.Params.PacketizationMode,
 		"remote", conf.Remote.String(),
 		"remoteRTCP", conf.RemoteRTCP.String(),
@@ -384,12 +391,13 @@ func (v *videoPort) startRepair(r *videoRepair, pass *h264Passthrough, waited ti
 	}
 }
 
-func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint8, pass *h264Passthrough, repair *videoRepair) {
+func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint8, pass *h264Passthrough, repair *videoRepair, svc *svcFilter) {
 	defer v.wg.Done()
 	var (
 		buf      = make([]byte, videoMaxPacket+1)
 		dbuf     []byte
 		pkt      rtp.Packet
+		base     []rtp.Packet
 		out      []rtp.Packet
 		lastSeq  uint16
 		lastSSRC uint32
@@ -446,42 +454,56 @@ func (v *videoPort) readLoop(in net.Conn, decrypt *psrtp.Context, pt, altPT uint
 			haveSeq = true
 		}
 
-		if info := inspectH264(pkt.Payload); info.idrStart || info.sps != nil {
-			v.kfPending.Store(0) // the endpoint sent a keyframe
+		// Loss and RTCP above count the stream as sent; from here on, an SVC stream is its base layer.
+		if svc != nil {
+			base = svc.push(&pkt, base[:0])
+		} else {
+			base = append(base[:0], pkt)
 		}
-		out = pass.process(&pkt.Header, pkt.Payload, out)
-		if repair != nil {
-			for i := range out {
-				repair.decode(&out[i])
-			}
-			if !repair.active() {
-				if since := v.kfPending.Load(); since != 0 {
-					if waited := time.Since(time.Unix(0, since)); waited > repairAfter {
-						v.startRepair(repair, pass, waited)
-					}
-				}
-			}
-			if repair.active() {
-				continue // the room gets the re-encoded stream
-			}
-		}
-		box := v.sink.Load()
-		if box == nil || box.w == nil {
-			continue
-		}
-		for i := range out {
-			if err := box.w.WriteRTP(&out[i]); err != nil {
-				if !refused {
-					refused = true
-					v.log.Warnw("room refused SIP video; the picture may not decode", err,
-						"payloadSize", len(out[i].Payload), "seq", out[i].SequenceNumber)
-				} else {
-					v.log.Debugw("cannot forward video", "error", err)
-				}
-				break
-			}
+		for i := range base {
+			out = v.forwardInbound(&base[i], pass, repair, out, &refused)
 		}
 	}
+}
+
+// forwardInbound passes one H.264 packet of the endpoint's stream on to the room. out is scratch space.
+func (v *videoPort) forwardInbound(pkt *rtp.Packet, pass *h264Passthrough, repair *videoRepair, out []rtp.Packet, refused *bool) []rtp.Packet {
+	if info := inspectH264(pkt.Payload); info.idrStart || info.sps != nil {
+		v.kfPending.Store(0) // the endpoint sent a keyframe
+	}
+	out = pass.process(&pkt.Header, pkt.Payload, out)
+	if repair != nil {
+		for i := range out {
+			repair.decode(&out[i])
+		}
+		if !repair.active() {
+			if since := v.kfPending.Load(); since != 0 {
+				if waited := time.Since(time.Unix(0, since)); waited > repairAfter {
+					v.startRepair(repair, pass, waited)
+				}
+			}
+		}
+		if repair.active() {
+			return out // the room gets the re-encoded stream
+		}
+	}
+	box := v.sink.Load()
+	if box == nil || box.w == nil {
+		return out
+	}
+	for i := range out {
+		if err := box.w.WriteRTP(&out[i]); err != nil {
+			if !*refused {
+				*refused = true
+				v.log.Warnw("room refused SIP video; the picture may not decode", err,
+					"payloadSize", len(out[i].Payload), "seq", out[i].SequenceNumber)
+			} else {
+				v.log.Debugw("cannot forward video", "error", err)
+			}
+			break
+		}
+	}
+	return out
 }
 
 func (v *videoPort) WriteInboundVideoTo(w VideoWriter) VideoWriter {

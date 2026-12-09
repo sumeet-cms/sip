@@ -158,3 +158,9 @@ func TestH323VideoPorts(t *testing.T) {
 		t.Fatal("the keyframe request did not arrive as a fast update")
 	}
 }
+
+func TestH323ProfilesSkipSVC(t *testing.T) {
+	bits, order := h323Profiles(&VideoOptions{Codecs: []H264Profile{H264ProfileSVC, H264ProfileHigh}})
+	require.Equal(t, h245.H264ProfileHigh, bits)
+	require.Equal(t, []int{h245.H264ProfileHigh}, order)
+}

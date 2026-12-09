@@ -35,6 +35,10 @@ func TestVideoConfigDefaults(t *testing.T) {
 	require.Equal(t, VideoResolution720p, v.MaxResolution)
 	require.False(t, v.AdaptationEnabled())
 
+	v = VideoConfig{Codecs: []string{"h264-high", "H264-SVC"}}
+	require.NoError(t, v.applyDefaults())
+	require.Equal(t, []string{VideoCodecH264High, VideoCodecH264SVC}, v.Codecs)
+
 	for _, bad := range []VideoConfig{
 		{Codecs: []string{"h265"}},
 		{Codecs: []string{"vp8"}},

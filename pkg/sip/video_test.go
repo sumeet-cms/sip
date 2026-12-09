@@ -577,3 +577,103 @@ func TestVideoOfferAnswer720pBaselineOnly(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(answer), "a=fmtp:126 profile-level-id=428016;packetization-mode=1;max-mbps=108000;max-fs=3600")
 }
+
+// polySVCOffer is a Poly endpoint in SVC mode: H.264 SVC only, no plain H.264.
+const polySVCOffer = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+c=IN IP4 127.0.0.1
+t=0 0
+m=audio 40000 RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+m=video 40002 RTP/AVP 109
+b=AS:2048
+a=rtpmap:109 H264-SVC/90000
+a=fmtp:109 profile-level-id=530028;packetization-mode=1;max-mbps=244800;max-fs=8160
+a=rtcp-fb:109 ccm fir
+a=sendrecv
+`
+
+func TestSelectH264SVC(t *testing.T) {
+	svc := h264Format{pt: 109, params: H264Params{ProfileLevelID: "530028", PacketizationMode: 1, SVC: true}}
+	avc0 := h264Format{pt: 97, params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 0}}
+	withSVC := []H264Profile{H264ProfileSVC, H264ProfileHigh, H264ProfileMain, H264ProfileBaseline}
+
+	_, ok := selectH264([]h264Format{svc}, nil)
+	assert.False(t, ok, "SVC only when configured")
+
+	f, ok := selectH264([]h264Format{svc}, withSVC)
+	require.True(t, ok)
+	assert.Equal(t, uint8(109), f.pt)
+
+	f, ok = selectH264([]h264Format{svc, avc0}, withSVC)
+	require.True(t, ok)
+	assert.Equal(t, uint8(97), f.pt, "plain H.264, even mode 0, before SVC wherever it is configured")
+
+	f, ok = selectH264([]h264Format{svc, {pt: 110, params: H264Params{ProfileLevelID: "530028", PacketizationMode: 0, SVC: true}}}, withSVC)
+	require.True(t, ok)
+	assert.Equal(t, uint8(109), f.pt, "SVC mode 1 before SVC mode 0")
+
+	_, ok = selectH264([]h264Format{{pt: 111, params: H264Params{ProfileLevelID: "530028", PacketizationMode: 1, SVC: true, MSTMode: "NI-T"}}}, withSVC)
+	assert.False(t, ok, "multi-session SVC is not taken")
+	_, ok = selectH264([]h264Format{{pt: 112, params: H264Params{ProfileLevelID: "530028", PacketizationMode: 2, SVC: true}}}, withSVC)
+	assert.False(t, ok, "interleaved SVC is not taken")
+
+	_, ok = selectH264([]h264Format{{pt: 96, params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 1}}}, []H264Profile{H264ProfileSVC})
+	assert.False(t, ok, "SVC alone does not accept plain H.264")
+
+	assert.Equal(t, H264ProfileBaseline, H264Params{ProfileLevelID: "530028", SVC: true}.ProfileClass(), "Scalable Baseline: Constrained Baseline base layer")
+	assert.Equal(t, H264ProfileHigh, H264Params{ProfileLevelID: "560028", SVC: true}.ProfileClass(), "Scalable High: High base layer")
+
+	p := parseH264Fmtp("profile-level-id=530028;packetization-mode=1;mst-mode=ni-t")
+	assert.Equal(t, "NI-T", p.MSTMode)
+}
+
+func TestVideoAnswerPolySVCOffer(t *testing.T) {
+	opts := &VideoOptions{Codecs: []H264Profile{H264ProfileHigh, H264ProfileMain, H264ProfileBaseline, H264ProfileSVC}}
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{IP: newIP("127.0.0.1"), Video: opts}, RoomSampleRate)
+	answer, err := m.GenerateAnswer(crlfSDP(polySVCOffer))
+	require.NoError(t, err)
+	video := parseSDP(t, answer).MediaDescriptions[1]
+	assert.Equal(t, []string{"109"}, video.MediaName.Formats)
+	assert.Equal(t, []string{"109 H264-SVC/90000"}, attrValues(video, "rtpmap"))
+	assert.Equal(t, []string{"109 profile-level-id=530028;packetization-mode=1;max-mbps=244800;max-fs=8160"}, attrValues(video, "fmtp"))
+
+	conf := m.Video().Config()
+	require.NotNil(t, conf)
+	assert.True(t, conf.Params.SVC)
+	assert.Equal(t, uint8(109), conf.PayloadType)
+	assert.Equal(t, H264ProfileBaseline, conf.Params.ProfileClass(), "we send Constrained Baseline AVC to it")
+
+	// Without h264-svc configured, an SVC-only offer has no common format.
+	plain := newTestPort(t, logger.NewTestLogger(t), newTestConn(2), &MediaOptions{IP: newIP("127.0.0.1"), Video: &VideoOptions{}}, RoomSampleRate)
+	answer, err = plain.GenerateAnswer(crlfSDP(polySVCOffer))
+	require.NoError(t, err)
+	assert.Contains(t, string(answer), "m=video 0 ")
+}
+
+func TestVideoOfferSVC(t *testing.T) {
+	opts := &VideoOptions{Codecs: []H264Profile{H264ProfileSVC, H264ProfileHigh, H264ProfileBaseline}}
+	caller := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{IP: newIP("127.0.0.1"), Video: opts}, RoomSampleRate)
+	offer, err := caller.GenerateOffer()
+	require.NoError(t, err)
+	video := parseSDP(t, offer).MediaDescriptions[1]
+	assert.Equal(t, []string{"98", "96", "97", "102"}, video.MediaName.Formats, "SVC last, wherever it is configured")
+	assert.Contains(t, attrValues(video, "rtpmap"), "102 H264-SVC/90000")
+	assert.Contains(t, attrValues(video, "fmtp"), "102 profile-level-id=560028;level-asymmetry-allowed=1;max-mbps=244800;max-fs=8160;packetization-mode=1")
+
+	// A peer that answers with SVC alone, renumbered: we read ours too.
+	answer := strings.Join([]string{
+		"v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "c=IN IP4 127.0.0.1", "t=0 0",
+		"m=audio 40000 RTP/AVP 0", "a=rtpmap:0 PCMU/8000",
+		"m=video 40002 RTP/AVP 120", "a=rtpmap:120 H264-SVC/90000",
+		"a=fmtp:120 profile-level-id=560028;packetization-mode=1", "a=sendrecv", "",
+	}, "\r\n")
+	require.NoError(t, caller.ProcessAnswer([]byte(answer)))
+	conf := caller.Video().Config()
+	require.NotNil(t, conf)
+	assert.True(t, conf.Params.SVC)
+	assert.Equal(t, uint8(120), conf.PayloadType)
+	assert.Equal(t, uint8(videoPTSVCMode1), conf.AltReceivePayloadType)
+	assert.Equal(t, H264ProfileHigh, conf.Params.ProfileClass())
+}

@@ -49,6 +49,8 @@ func h323Profiles(opts *VideoOptions) (bits int, order []int) {
 			b = h245.H264ProfileHigh
 		case H264ProfileMain:
 			b = h245.H264ProfileMain
+		case H264ProfileSVC:
+			continue // H.323 SVC (H.241 Annex G) is not negotiated yet
 		default:
 			b = h245.H264ProfileBaseline
 		}

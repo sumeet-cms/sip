@@ -209,6 +209,9 @@ type VideoConfig struct {
 	// "h264-baseline" (Constrained Baseline). Default all three in that order. It orders our offer and
 	// picks among the formats a peer offers; packetization mode 1 still goes first, since only it can
 	// take forwarded room video.
+	// "h264-svc" (off by default) also accepts H.264 SVC (RFC 6190 H264-SVC, H.241 Annex G), as Poly
+	// endpoints in SVC mode send it. Only the AVC base layer is used; enhancement layers are dropped.
+	// It is chosen only when the peer offers no plain H.264, wherever it is in the list.
 	Codecs []string `yaml:"codecs"`
 	// MaxResolution is the largest picture we accept from endpoints and send them: "1080p" (default)
 	// or "720p". The grid is also bounded by composite.width/height.
@@ -223,6 +226,7 @@ const (
 	VideoCodecH264High     = "h264-high"
 	VideoCodecH264Main     = "h264-main"
 	VideoCodecH264Baseline = "h264-baseline"
+	VideoCodecH264SVC      = "h264-svc"
 )
 
 // Video resolutions for VideoConfig.MaxResolution.
@@ -241,11 +245,11 @@ func (v *VideoConfig) applyDefaults() error {
 	for i, c := range v.Codecs {
 		c = strings.ToLower(strings.TrimSpace(c))
 		switch c {
-		case VideoCodecH264High, VideoCodecH264Main, VideoCodecH264Baseline:
+		case VideoCodecH264High, VideoCodecH264Main, VideoCodecH264Baseline, VideoCodecH264SVC:
 		case "h265", "hevc":
 			return fmt.Errorf("video.codecs: %q is not yet supported", c)
 		default:
-			return fmt.Errorf("video.codecs: unknown codec %q (want h264-high, h264-main or h264-baseline)", c)
+			return fmt.Errorf("video.codecs: unknown codec %q (want h264-high, h264-main, h264-baseline or h264-svc)", c)
 		}
 		if seen[c] {
 			return fmt.Errorf("video.codecs: %q listed twice", c)
