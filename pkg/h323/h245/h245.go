@@ -93,6 +93,8 @@ type Message struct {
 	// VideoFastUpdate is a MiscellaneousCommand asking the sender of Channel for a full picture.
 	VideoFastUpdate bool
 	FlowControl     *FlowControl
+	// Generic is a genericRequest, genericResponse, genericCommand or genericIndication (H.239).
+	Generic *GenericMessage
 }
 
 func (m *Message) String() string {
@@ -104,6 +106,9 @@ func (m *Message) String() string {
 	}
 	if n, ok := names[m.Kind][m.Type]; ok {
 		return n
+	}
+	if m.Generic != nil {
+		return [...]string{"GenericRequest", "GenericResponse", "GenericCommand", "GenericIndication"}[m.Kind] + " " + m.Generic.String()
 	}
 	return fmt.Sprintf("%s-%d", [...]string{"request", "response", "command", "indication"}[m.Kind], m.Type)
 }
@@ -715,6 +720,13 @@ type TerminalCapabilitySet struct {
 	UserInput bool
 	// Video are the receive H.264 capabilities (ours, or the remote's).
 	Video []H264
+	// Content is the H.264 we receive in the H.239 presentation role, announced with the H.239
+	// control capability (ours; nil: none).
+	Content *H264
+	// H239Control and ContentVideo are the remote's H.239 control capability and the H.264 it
+	// receives in the presentation role.
+	H239Control  bool
+	ContentVideo []H264
 	// Packetizations are the payload formats the remote receives (its h2250Capability).
 	Packetizations []RTPPayloadType
 	// Partial reports that decoding stopped before the end of the capability table.
@@ -786,11 +798,17 @@ func decodeTCS(r *per.Reader) *TerminalCapabilitySet {
 		idx, ext := r.Choice(12, true)
 		switch {
 		case ext:
-			r.OpenType()
+			enc := r.OpenType()
 			// receiveUserInputCapability or receiveAndTransmitUserInputCapability: the remote
 			// takes DTMF as H.245 user input.
 			if idx == 12+3 || idx == 12+5 {
 				m.UserInput = true
+			}
+			if idx == 12+6 { // genericControlCapability
+				s := per.NewReader(enc)
+				if oid, _, _ := decodeGenericCapability(s); s.Err() == nil && oid.Equal(OIDH239Control) {
+					m.H239Control = true
+				}
 			}
 		case idx == 0:
 			skipNonStandard(r)
@@ -812,7 +830,12 @@ func decodeTCS(r *per.Reader) *TerminalCapabilitySet {
 				m.Partial = true
 				return m
 			}
-			if v.H264 != nil && idx != 2 {
+			switch {
+			case v.H264 == nil || idx == 2:
+			case v.Presentation():
+				m.ContentVideo = append(m.ContentVideo, *v.H264)
+			case v.Kind == "extended": // live role: not main video either
+			default:
 				m.Video = append(m.Video, *v.H264)
 			}
 		case idx == 10: // h233EncryptionTransmitCapability
@@ -875,6 +898,9 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 	if m.UserInput {
 		n += len(userInputCapabilities)
 	}
+	if m.Content != nil {
+		n += 2 // the H.239 control capability and the presentation video
+	}
 	w.Bit(false)
 	w.Bit(true) // multiplexCapability
 	w.Bit(n > 0)
@@ -928,7 +954,24 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 		w.Choice(1, 12, true) // receiveVideoCapability
 		v.encode(w)
 	}
-	// One descriptor: any one of the audio codecs, with telephone events, with any one video codec.
+	var content, control int
+	if m.Content != nil {
+		entry++
+		content = entry
+		w.Bit(true)
+		w.Constrained(int64(entry), 1, 65535)
+		w.Choice(1, 12, true) // receiveVideoCapability
+		Video{H264: m.Content, Kind: "extended", Role: RolePresentation}.encode(w)
+		entry++
+		control = entry
+		w.Bit(true)
+		w.Constrained(int64(entry), 1, 65535)
+		w.ChoiceExt(6, per.Encode(func(w *per.Writer) { // genericControlCapability
+			encodeGenericCapability(w, OIDH239Control, nil)
+		}))
+	}
+	// One descriptor: any one of the audio codecs, with telephone events, with any one video
+	// codec, with presentation video and H.239 control.
 	var sets [][]int
 	for _, set := range [][]int{audio, video} {
 		if len(set) > 0 {
@@ -940,6 +983,9 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 	}
 	for _, e := range userInput {
 		sets = append(sets, []int{e}) // each kind of user input, together with the rest
+	}
+	if content != 0 {
+		sets = append(sets, []int{content}, []int{control})
 	}
 	w.ConstrainedLength(1, 1, 256)
 	w.Bit(true)
@@ -1006,7 +1052,14 @@ func decodeOne(r *per.Reader) (m *Message, complete bool, err error) {
 	typ, text := r.Choice(roots[kind], true)
 	m.Type = typ
 	if text {
-		r.OpenType()
+		enc := r.OpenType()
+		if typ == [...]int{ReqGeneric, RespGeneric, CmdGeneric, IndGeneric}[kind] {
+			// A generic message that does not decode is left as an unknown one.
+			s := per.NewReader(enc)
+			if g := decodeGenericMessage(s); s.Err() == nil {
+				m.Generic = g
+			}
+		}
 	} else {
 		switch {
 		case m.Kind == Request && typ == ReqMSD:

@@ -604,19 +604,21 @@ func (s *Server) onRRQ(ctx context.Context, m *h225.RegistrationRequest, raw []b
 		return rrj(m, gk, h225.RRJResourceUnavailable), nil
 	}
 	ep := &Endpoint{
-		ID:           id,
-		Extension:    ext,
-		Aliases:      aliasStrings(m.TerminalAlias),
-		CallSignal:   callSignal.String(),
-		RAS:          ras.String(),
-		Source:       src.String(),
-		H46018:       h46018,
-		NATed:        natted,
-		Username:     auth.username,
-		TTL:          ttl,
-		NodeID:       s.reg.NodeID(),
-		RegisteredAt: now,
-		ExpiresAt:    now.Add(time.Duration(ttl)*time.Second + keepaliveGrace),
+		ID:         id,
+		Extension:  ext,
+		Aliases:    aliasStrings(m.TerminalAlias),
+		CallSignal: callSignal.String(),
+		RAS:        ras.String(),
+		Source:     src.String(),
+		H46018:     h46018,
+		NATed:      natted,
+		Username:   auth.username,
+		TTL:        ttl,
+
+		ContentSharing: auth.account.ContentSharing,
+		NodeID:         s.reg.NodeID(),
+		RegisteredAt:   now,
+		ExpiresAt:      now.Add(time.Duration(ttl)*time.Second + keepaliveGrace),
 	}
 	for _, b := range bindings {
 		if b.Protocol == registrar.ProtocolH323 && b.DeviceID == id {

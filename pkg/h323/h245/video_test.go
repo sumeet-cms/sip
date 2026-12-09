@@ -148,7 +148,7 @@ func TestVideoOLC(t *testing.T) {
 	require.Equal(t, -1, m.OLC.ForwardParams.MediaPacketization.PayloadType)
 }
 
-// An H.239 content channel (extendedVideoCapability) decodes, to be refused.
+// An H.239 content channel whose extendedVideoCapability cannot be read still decodes, to be refused.
 func TestExtendedVideoOLC(t *testing.T) {
 	b := encodeMessage(Request, ReqOLC, func(w *per.Writer) {
 		w.Bit(false)

@@ -75,7 +75,7 @@ func (cm *callManager) h323LocalVideo(media MediaPort) *call.LocalVideo {
 	rtp := netip.AddrPortFrom(cm.sconf.MediaIP, uint16(port))
 	profiles, prefer := h323Profiles(opts)
 	level := h245.H241Level(h323VideoLevel(opts))
-	return &call.LocalVideo{
+	lv := &call.LocalVideo{
 		RTP:  rtp,
 		RTCP: netip.AddrPortFrom(rtp.Addr(), rtp.Port()+1),
 		Receive: h245.H264{
@@ -91,6 +91,65 @@ func (cm *callManager) h323LocalVideo(media MediaPort) *call.LocalVideo {
 		},
 		Prefer: prefer,
 	}
+	if cm, ok := media.(contentMedia); ok && cm.Content() != nil {
+		// H.239: the endpoint's presentation, on the content port.
+		cp := cm.Content()
+		crtp := netip.AddrPortFrom(rtp.Addr(), uint16(cp.Video().Port()))
+		lv.Content = &call.LocalContent{
+			RTP:  crtp,
+			RTCP: netip.AddrPortFrom(crtp.Addr(), crtp.Port()+1),
+			Receive: h245.H264{
+				Profiles:   profiles | h245.H264ProfileBaseline,
+				Level:      level,
+				MaxBitRate: cp.opts.MaxBitrateKbps * 1000,
+			},
+		}
+	}
+	return lv
+}
+
+// h323ContentConfig is the VideoConfig of an H.323 endpoint's presentation channel: receive only.
+func h323ContentConfig(m *call.ContentMedia) *VideoConfig {
+	return &VideoConfig{
+		PayloadType:        uint8(m.PayloadType),
+		ReceivePayloadType: uint8(m.PayloadType),
+		Params: H264Params{
+			ProfileLevelID:    m.H264.ProfileLevelID(),
+			PacketizationMode: 1,
+			MaxFS:             m.H264.MaxFS,
+			MaxMBPS:           m.H264.MaxMBPS,
+		},
+		RemoteRTCP:    m.RemoteRTCP,
+		PeerDirection: psdp.DirectionSendOnly,
+	}
+}
+
+// h323Content is the content side of an H.323 call (H.239).
+type h323Content interface {
+	OnContent(fn func(m *call.ContentMedia, shared bool))
+	RequestContentFastUpdate()
+}
+
+// h323FollowContent starts and stops the media port's presentation stream as the endpoint
+// shares, and asks for its keyframes with H.245 fast updates. Set it up before answering, so a
+// share that starts with the call is not missed; the room side is callContent's.
+func h323FollowContent(log logger.Logger, media MediaPort, c h323Content) {
+	m, ok := media.(contentMedia)
+	if !ok || m.Content() == nil {
+		return
+	}
+	cp := m.Content()
+	cp.Video().SetSignalingKeyframeRequest(c.RequestContentFastUpdate)
+	c.OnContent(func(cm *call.ContentMedia, shared bool) {
+		if shared {
+			if err := cp.startDirect(h323ContentConfig(cm)); err != nil {
+				log.Warnw("cannot start the H.323 presentation stream", err)
+				return
+			}
+			log.Infow("H.323 endpoint shares content", "channel", cm.Channel, "payloadType", cm.PayloadType, "h264", cm.H264.String())
+		}
+		cp.SetFloor(shared)
+	})
 }
 
 // h323VideoConfig is the VideoConfig of negotiated H.323 video.

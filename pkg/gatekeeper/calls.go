@@ -45,6 +45,8 @@ type Caller struct {
 	EndpointID string
 	Extension  string
 	Username   string
+	// ContentSharing is set when the endpoint's account may share content (H.239).
+	ContentSharing bool
 }
 
 // CallSignalAddress is where admitted calls are sent.
@@ -140,16 +142,20 @@ func (s *Server) CallerOf(ctx context.Context, src netip.Addr, callID h225.GUID,
 	if a, ok := s.admitted.Get(callID); ok && a.Source == src {
 		ep, err := s.eps.Get(ctx, a.EndpointID, s.now())
 		if err == nil && ep != nil {
-			return Caller{EndpointID: ep.ID, Extension: ep.Extension, Username: ep.Username}, true
+			return callerOf(ep), true
 		}
 	}
 	if endpointID != "" {
 		ep, err := s.eps.Get(ctx, endpointID, s.now())
 		if err == nil && ep != nil {
 			if a, err := netip.ParseAddrPort(ep.Source); err == nil && a.Addr().Unmap() == src {
-				return Caller{EndpointID: ep.ID, Extension: ep.Extension, Username: ep.Username}, true
+				return callerOf(ep), true
 			}
 		}
 	}
 	return Caller{}, false
+}
+
+func callerOf(ep *Endpoint) Caller {
+	return Caller{EndpointID: ep.ID, Extension: ep.Extension, Username: ep.Username, ContentSharing: ep.ContentSharing}
 }

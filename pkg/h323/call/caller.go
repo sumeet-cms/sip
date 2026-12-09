@@ -371,6 +371,17 @@ func (c *Caller) RequestVideoFastUpdate() {
 // OnVideoFastUpdate sets what to call when the endpoint asks us for a full picture.
 func (c *Caller) OnVideoFastUpdate(fn func()) { c.h245.onFastUpdate.Store(&fn) }
 
+// OnContent sets what to call when the endpoint starts sharing content (H.239), with its
+// presentation channel, and when it stops (nil, false). Calls come in order, one at a time.
+func (c *Caller) OnContent(fn func(m *ContentMedia, shared bool)) { c.h245.onContent.Store(&fn) }
+
+// RequestContentFastUpdate asks the endpoint for a full picture of its presentation.
+func (c *Caller) RequestContentFastUpdate() {
+	if pdu := c.h245.contentFastUpdate(); pdu != nil {
+		c.sendH245(pdu)
+	}
+}
+
 // OnVideoBitRate sets what to call when the most we may send changes after video started (H.245
 // flow control or a new capability set), in bit/s; 0 means no limit.
 func (c *Caller) OnVideoBitRate(fn func(bps int)) { c.h245.onBitRate.Store(&fn) }

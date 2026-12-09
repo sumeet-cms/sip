@@ -228,7 +228,7 @@ type h323Directory struct {
 
 func (d h323Directory) CallerOf(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (sip.H323Caller, bool) {
 	c, ok := d.gk.CallerOf(ctx, src, callID, endpointID)
-	return sip.H323Caller{EndpointID: c.EndpointID, Extension: c.Extension}, ok
+	return sip.H323Caller{EndpointID: c.EndpointID, Extension: c.Extension, ContentSharing: c.ContentSharing}, ok
 }
 
 func (d h323Directory) Reach(ctx context.Context, endpointID string, callID h225.GUID) (net.Conn, error) {

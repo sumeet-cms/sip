@@ -60,7 +60,8 @@ Standards and endpoint behaviour supported:
 - **SRTP:** SDES keys per m-line.
 - **Presentation:** off by default: slides (`a=content:slides`) and BFCP are **declined** (port 0), so calls continue
   with main video only. With `video.content.enabled`, registered endpoints whose account has `content_sharing`
-  can share content into the meeting (BFCP over UDP or TCP, RFC 8855/8856); see section 4.4.
+  can share content into the meeting (BFCP over UDP or TCP, RFC 8855/8856; H.239 for H.323 endpoints); see
+  section 4.4.
 
 ---
 
@@ -191,7 +192,7 @@ video:
 | `video.composite.max_1080p_outputs` | `2` | With a 1920×1080 composite, the most endpoints a node sends the grid to at 1080p at once; further ones get 720p. Negative: none. It guards CPU-only nodes. |
 | `video.composite.fps` | `15` | Frame rate of the grid. |
 | `video.composite.max_tiles` | `9` | Most tiles in the grid (at least 2). Every SIP/H.323 endpoint and WebRTC user gets a tile, camera on or off; agents get one only with a camera on. Each tile shows the participant's name at the bottom left; a tile whose camera is off shows their initials in the centre. With more participants than tiles, the last tile shows "+N" and the others go to the most recent speakers: someone without a tile who speaks takes, in place, the tile of whoever spoke least recently (at most one swap every 2 s). Cameras of participants without a tile aren't decoded. |
-| `video.content.enabled` | `false` | Content sharing from registered SIP endpoints whose account has `content_sharing` (section 4.4). Everyone else's presentation stream is declined, as when this is off. |
+| `video.content.enabled` | `false` | Content sharing from registered SIP and H.323 endpoints whose account has `content_sharing` (section 4.4). Everyone else's presentation stream is declined, as when this is off. |
 | `video.content.transports` | `[udp, tcp]` | BFCP transports accepted. Poly endpoints prefer UDP, Cisco ones TCP. TLS/DTLS BFCP is not supported. |
 | `video.content.max_bitrate_kbps` | `1536` | The most content bitrate we ask the endpoint to send (`b=AS` / `b=TIAS` on the slides line). |
 | `video.composite.hw_accel` | `auto` | `auto` uses VA-API (if `/dev/dri/renderD128` exists) or NVENC (if the plugin loads), otherwise x264. `none` forces software. Mode-0 endpoints always use x264, since hardware encoders can't limit slice size. |
@@ -205,20 +206,22 @@ setting them, so **in a self-hosted deployment `video.enabled` is the on/off swi
 To serve audio-only and video trunks differently, run two SIP deployments with different configs, and point
 each trunk's SIP traffic at the matching deployment.
 
-### 4.4 Content sharing (BFCP), per account
+### 4.4 Content sharing (BFCP, H.239), per account
 
 An endpoint's presentation (laptop on HDMI, the Share button) can be published into the meeting as a **screen
 share**. It is enabled per account, so only selected endpoints get it:
 
 1. Set `video.enabled: true` and `video.content.enabled: true`.
 2. Have the account lookup (section 12.3) answer `"content_sharing": true` for the accounts that may share. A
-   missing field means off. The lookup runs on every call (the INVITE is authenticated), so a change applies
-   to the next call.
+   missing field means off. For SIP the lookup runs on every call (the INVITE is authenticated), so a change
+   applies to the next call. For H.323 it runs when the endpoint registers (RRQ): a change applies after its
+   next full registration (keepalives don't look the account up again), or once it re-registers.
 
-Only **registered SIP endpoints calling a meeting** get it. Unregistered and trunk callers, calls between
-extensions, outbound calls and H.323 calls (H.239) are declined.
+Only **registered endpoints calling a meeting** get it: SIP endpoints registered with the registrar, H.323
+endpoints registered with the gatekeeper. Unregistered and trunk callers, direct H.323 calls
+(`allow_unregistered_calls`), calls between extensions and outbound calls are declined.
 
-On a call:
+On a SIP call:
 - The endpoint offers a second video line (`a=content:slides`, `a=label:N`) and a BFCP line
   (`m=application … UDP/BFCP` or `TCP/BFCP`, `a=floorid:F mstrm:N`). We answer the slides line `recvonly`
   and the BFCP line as floor control server (`a=floorctrl:s-only`; `a=setup:passive` over TCP). If either is
@@ -228,8 +231,22 @@ On a call:
 - It is unpublished when the endpoint releases the floor, closes the BFCP TCP connection, says Goodbye,
   removes the lines in a re-INVITE, or hangs up.
 
+On an H.323 call (H.239):
+- Our capability set adds the H.239 control capability and H.264 in the presentation role
+  (`extendedVideoCapability`), each in its own simultaneous set. Without `content_sharing` they are left out,
+  so the endpoint knows it cannot share.
+- The endpoint asks for the presentation token (`presentationTokenRequest`), which is granted at once, and
+  opens a video channel in the presentation role, which we accept on the content port, in the session it
+  names. An endpoint that opens the channel without asking for the token shares too.
+  `flowControlReleaseRequest` is acknowledged.
+- The stream is published as for SIP, and unpublished when the endpoint releases the token
+  (`presentationTokenRelease`), closes the channel, or hangs up. Keyframes are asked with H.245
+  `videoFastUpdatePicture` on that channel.
+
 Logs: `content sharing negotiated`, `floor granted`, `endpoint started sharing content`,
-`endpoint stopped sharing content`; `declining content sharing` gives the reason when it is refused.
+`endpoint stopped sharing content`; `declining content sharing` gives the reason when it is refused. For
+H.323: `presentation token requested`, `remote content channel accepted` (or `refused`),
+`H.323 endpoint shares content`, `presentation token released`, `remote content channel closed`.
 
 ---
 
@@ -936,7 +953,7 @@ go run ./test/h323client -gk <server>:1719 -e164 1001 -h323id roomA -call my-tes
 It registers, calls, sends a 1 kHz tone as G.711 µ-law, prints the RTP it receives, hangs up, disengages and
 unregisters.
 
-Video works as for SIP calls (section 12.10). Not supported yet: content (H.239), H.460.19 (media traversal;
+Video works as for SIP calls (section 12.10); content (H.239) as in section 4.4. Not supported yet: H.460.19 (media traversal;
 symmetric RTP is used instead), H.235 media encryption, and Q.931 overlap dialling.
 
 ### 12.9 Calls to H.323 endpoints
@@ -1047,8 +1064,8 @@ How it is negotiated (H.245, next to audio, never delaying or failing it):
   several), the one with our most preferred profile is used: one profile, capped by that capability's level,
   frame size and bit rate; packetization mode 1, or mode 0 (Constrained Baseline) when that is all it receives
   or it refuses mode 1. Mode-0 endpoints get the composed picture, as for SIP.
-- **Its channel** is accepted when it is H.264. A second video channel (content, H.239) is refused; the call
-  continues with main video.
+- **Its channel** is accepted when it is H.264. A second video channel (content, H.239) is accepted only for
+  accounts with `content_sharing` (section 4.4); otherwise it is refused and the call continues with main video.
 - **Keyframes:** a keyframe needed from the endpoint (a new subscriber, packet loss) is asked with an H.245
   `videoFastUpdatePicture` command (and RTCP PLI). Its fast update commands reach the room's publishers or the
   grid encoder as keyframe requests.
@@ -1081,7 +1098,8 @@ Log lines to look for: `H.323 video` (what was agreed), `opening our video chann
 accepted` or `refused`, then the SIP video lines (`video started`, `forwarding room video to SIP` or `sending
 composed room video to SIP`). `H.323 call without video` means the endpoint offered no H.264, or video is off.
 
-Limits: video agreed more than 10 s after the audio is ignored; content (H.239) is declined; a codec or
+Limits: video agreed more than 10 s after the audio is ignored; content (H.239) is received only, from accounts
+with `content_sharing`; a codec or
 resolution change in the middle of the call (closing and reopening the channel) is not followed.
 
 ---
@@ -1091,9 +1109,10 @@ resolution change in the middle of the call (closing and reopening the channel) 
 These are not done yet, so plan around them:
 
 - **Tested with a Poly Studio X30** and browsers in LiveKit Meet. Cisco endpoints have not been tested yet.
-- **Presentation (BFCP, slides)** reaches the room only from registered SIP endpoints with `content_sharing`
-  (section 4.4), not from H.323 (H.239). The other direction is not done: a screen share in the room replaces
-  the main video sent to SIP endpoints, rather than going on their slides line. With the grid (layout `grid`,
+- **Presentation (BFCP, slides; H.239)** reaches the room only from registered SIP and H.323 endpoints with
+  `content_sharing` (section 4.4). The other direction is not done: a screen share in the room replaces the main
+  video sent to SIP and H.323 endpoints, rather than going on their slides line or H.239 channel. H.239 has
+  been tested only against our own encoding so far, not yet with a real endpoint. With the grid (layout `grid`,
   or `auto` with 3 or more people), the sharing endpoint also gets its own share back as main video, since
   every endpoint gets the same grid.
 - **Session timers (RFC 4028)** are not implemented. We never advertise them, which the RFC allows, and CUCM then

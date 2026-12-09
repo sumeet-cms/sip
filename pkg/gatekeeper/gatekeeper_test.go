@@ -621,3 +621,36 @@ func TestRegisterHTTPAuth(t *testing.T) {
 	}
 	assert.False(t, g.reg.Banned(device, "someone else"))
 }
+
+// contentAccounts accepts anyone, as accept_all does, and lets them share content.
+type contentAccounts struct{}
+
+func (contentAccounts) Lookup(context.Context, registrar.AuthRequest) (registrar.AuthResult, error) {
+	return registrar.AuthResult{Allowed: true, AcceptAnyResponse: true, ContentSharing: true}, nil
+}
+
+// content_sharing is read at a full registration and kept through keepalives.
+func TestCallerContentSharing(t *testing.T) {
+	ctx := context.Background()
+	src := device + ":1719"
+
+	g := newTestGK(t, nil)
+	rcfOf(t, g.send(t, rrq(1, h225.DialedDigits("1001")), src))
+	c, ok := g.CallerOf(ctx, netip.MustParseAddr(device), h225.GUID{1}, "ep1")
+	require.True(t, ok)
+	assert.False(t, c.ContentSharing, "off unless the account says so")
+
+	g = newTestGK(t, contentAccounts{})
+	rcfOf(t, g.send(t, rrq(1, h225.DialedDigits("1001")), src))
+	c, ok = g.CallerOf(ctx, netip.MustParseAddr(device), h225.GUID{1}, "ep1")
+	require.True(t, ok)
+	assert.True(t, c.ContentSharing)
+
+	rcfOf(t, g.send(t, keepAlive(2, "ep1"), src))
+	callID := h225.GUID{7, 7, 7}
+	_, ok = g.send(t, arq(3, "ep1", callID), src).(*h225.AdmissionConfirm)
+	require.True(t, ok)
+	c, ok = g.CallerOf(ctx, netip.MustParseAddr(device), callID, "")
+	require.True(t, ok)
+	assert.True(t, c.ContentSharing, "kept through a keepalive, and found by admission")
+}

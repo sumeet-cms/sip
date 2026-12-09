@@ -42,12 +42,15 @@ type Endpoint struct {
 	NATed    bool   `json:"nated,omitempty"`
 	Username string `json:"username,omitempty"`
 	// Mechanism and Version of the H.235 token it authenticated with ("" when none).
-	Mechanism    string    `json:"mechanism,omitempty"`
-	Version      uint32    `json:"version,omitempty"`
-	TTL          int       `json:"ttl"`
-	NodeID       string    `json:"node_id"`
-	RegisteredAt time.Time `json:"registered_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	Mechanism string `json:"mechanism,omitempty"`
+	Version   uint32 `json:"version,omitempty"`
+	// ContentSharing is set when the endpoint's account may share content (H.239) into
+	// meetings, as the account lookup answered at its last full registration.
+	ContentSharing bool      `json:"content_sharing,omitempty"`
+	TTL            int       `json:"ttl"`
+	NodeID         string    `json:"node_id"`
+	RegisteredAt   time.Time `json:"registered_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
 }
 
 // EndpointStore keeps endpoint records, shared by every node.

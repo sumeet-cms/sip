@@ -26,8 +26,8 @@ import (
 //
 // We open our channel once the remote's capability set says it receives H.264 and master/slave
 // determination is done, in packetization mode 1 when it receives it (mode 0 otherwise, or when it
-// refuses mode 1). Its channel is accepted when it carries H.264; others (H.263, H.239 content)
-// are refused, and the call goes on without them.
+// refuses mode 1). Its channel is accepted when it carries H.264; others (H.263) are refused, and
+// the call goes on without them. H.239 content channels are content.go's.
 
 const (
 	// videoChannel is the number of the logical channel we send video on (+1 when reopened).
@@ -48,6 +48,8 @@ type LocalVideo struct {
 	// Prefer lists the H.241 profile bits we send, most preferred first. Empty means Baseline only.
 	// Our channel carries the first one the remote receives (and Send.Profiles allows).
 	Prefer []int
+	// Content, when set, receives the remote's H.239 presentation; nil refuses it.
+	Content *LocalContent
 }
 
 // VideoMedia is the negotiated video of a call.

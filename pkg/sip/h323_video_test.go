@@ -164,3 +164,58 @@ func TestH323ProfilesSkipSVC(t *testing.T) {
 	require.Equal(t, h245.H264ProfileHigh, bits)
 	require.Equal(t, []int{h245.H264ProfileHigh}, order)
 }
+
+// fakeH323Content records what h323FollowContent registers.
+type fakeH323Content struct {
+	on        func(*call.ContentMedia, bool)
+	keyframes int
+}
+
+func (f *fakeH323Content) OnContent(fn func(*call.ContentMedia, bool)) { f.on = fn }
+func (f *fakeH323Content) RequestContentFastUpdate()                   { f.keyframes++ }
+
+// With content sharing on, H.323 calls announce the content port and follow the endpoint's
+// presentation onto it.
+func TestH323Content(t *testing.T) {
+	log := logger.NewTestLogger(t)
+	cm := &callManager{sconf: &ServiceConfig{MediaIP: newIP("127.0.0.1")}}
+
+	plain := newTestPort(t, log, newTestConn(1), &MediaOptions{IP: newIP("127.0.0.1"), Video: &VideoOptions{}}, RoomSampleRate)
+	require.Nil(t, cm.h323LocalVideo(plain).Content, "content off")
+
+	mp := newTestPort(t, log, newTestConn(2), &MediaOptions{IP: newIP("127.0.0.1"),
+		Video: &VideoOptions{Content: &ContentOptions{MaxBitrateKbps: 1000, UDP: true, TCP: true}}}, RoomSampleRate)
+	lv := cm.h323LocalVideo(mp)
+	require.NotNil(t, lv.Content)
+	require.Equal(t, mp.Content().Video().Port(), int(lv.Content.RTP.Port()))
+	require.Equal(t, lv.Content.RTP.Port()+1, lv.Content.RTCP.Port())
+	require.Equal(t, 1000000, lv.Content.Receive.MaxBitRate)
+	require.NotEqual(t, lv.RTP, lv.Content.RTP)
+
+	var floor []bool
+	mp.Content().OnFloor(func(g bool) { floor = append(floor, g) })
+	fc := &fakeH323Content{}
+	h323FollowContent(log, mp, fc)
+	require.NotNil(t, fc.on)
+
+	media := &call.ContentMedia{Channel: 7, PayloadType: 109, RemoteRTCP: netip.MustParseAddrPort("127.0.0.1:5011"),
+		H264: h245.H264{Profiles: h245.H264ProfileHigh, Level: 71}}
+	fc.on(media, true)
+	v := mp.Content().Video()
+	require.True(t, v.started())
+	conf := v.Config()
+	require.EqualValues(t, 109, conf.receivePT())
+	require.Equal(t, psdp.DirectionSendOnly, conf.PeerDirection, "we only receive")
+	require.True(t, conf.PeerSends())
+	require.False(t, conf.PeerReceives())
+	require.Equal(t, "64001f", conf.Params.ProfileLevelID)
+	require.Equal(t, []bool{true}, floor)
+
+	v.RequestKeyframe() // no RTCP feedback on H.323: an H.245 fast update
+	require.Equal(t, 1, fc.keyframes)
+
+	fc.on(nil, false)
+	require.Equal(t, []bool{true, false}, floor)
+	fc.on(media, true) // shares again: the running stream is kept
+	require.Equal(t, []bool{true, false, true}, floor)
+}

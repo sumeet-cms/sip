@@ -47,6 +47,9 @@ type h245Session struct {
 	// onBitRate is called with the most we may send in bit/s (0: no limit) when it changes after
 	// video started.
 	onBitRate atomic.Pointer[func(int)]
+	// onContent is called when the remote starts sharing content (H.239), with its channel, and
+	// when it stops (nil, false).
+	onContent atomic.Pointer[func(*ContentMedia, bool)]
 
 	mu         sync.Mutex
 	tcsSeq     uint8
@@ -60,6 +63,10 @@ type h245Session struct {
 	ourOLCAck  *h245.OpenLogicalChannelAck
 	negotiated chan struct{}
 	video      videoState
+	content    contentState
+	// contentEvents are onContent calls not yet made; contentRunning while a goroutine makes them.
+	contentEvents  []contentEvent
+	contentRunning bool
 }
 
 // localMedia is our side of the media.
@@ -121,6 +128,10 @@ func (s *h245Session) tcs(codecs []h245.AudioCodec) []byte {
 	tcs := &h245.TerminalCapabilitySet{SeqNum: seq, TelephoneEventPT: telephoneEventPT, UserInput: true, Audio: audioOf(codecs, 30)}
 	if local != nil && local.Video != nil {
 		tcs.Video = []h245.H264{local.Video.Receive}
+		if c := local.Video.Content; c != nil {
+			r := c.Receive
+			tcs.Content = &r
+		}
 	}
 	return h245.EncodeTCS(tcs)
 }
@@ -175,6 +186,8 @@ func (s *h245Session) handle(msgs []*h245.Message) [][]byte {
 			s.msdDone = true
 			out = append(out, s.maybeOpenLocked()...)
 			s.mu.Unlock()
+		case m.Kind == h245.Request && m.Type == h245.ReqOLC && m.OLC != nil && m.OLC.Forward.Video != nil && m.OLC.Forward.Video.Kind == "extended":
+			out = append(out, s.onContentOLC(m.OLC)...)
 		case m.Kind == h245.Request && m.Type == h245.ReqOLC && m.OLC != nil && m.OLC.Forward.Video != nil:
 			out = append(out, s.onVideoOLC(m.OLC)...)
 		case m.Kind == h245.Request && m.Type == h245.ReqOLC && m.OLC != nil:
@@ -183,6 +196,7 @@ func (s *h245Session) handle(msgs []*h245.Message) [][]byte {
 			// Not decodable (a data channel, an encrypted one...): refuse the channel it names.
 			out = append(out, h245.EncodeOLCReject(max(m.Channel, 1), h245.OLCRejectDataTypeNotSupported))
 		case m.Kind == h245.Request && m.Type == h245.ReqCLC:
+			s.onContentCLC(m.Channel)
 			out = append(out, h245.EncodeCLCAck(m.Channel))
 		case m.Kind == h245.Request && m.Type == h245.ReqRoundTripDelay:
 			out = append(out, h245.EncodeRoundTripDelayResponse(m.SeqNum))
@@ -208,6 +222,12 @@ func (s *h245Session) handle(msgs []*h245.Message) [][]byte {
 		case m.Kind == h245.Command && m.EndSession:
 			if s.onEnd != nil {
 				go s.onEnd()
+			}
+		case m.Generic != nil && m.Generic.IsH239():
+			if replies, ok := s.onH239(m); ok {
+				out = append(out, replies...)
+			} else if fnu, ok := h245.EncodeFunctionNotUnderstood(m); ok {
+				out = append(out, fnu)
 			}
 		case m.Kind == h245.Indication && m.Type == h245.IndUserInput:
 			if s.onDTMF != nil {

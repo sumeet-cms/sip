@@ -321,8 +321,16 @@ func (h H264) encode(w *per.Writer) {
 // Video is a VideoCapability: H.264, or another one we only skip.
 type Video struct {
 	H264 *H264
-	// Kind names a capability that is not H.264 ("h261", "h263", "extended" for H.239...).
+	// Kind names a capability that is not plain H.264 ("h261", "h263", "extended" for H.239...).
+	// An extended capability may carry H.264 too.
 	Kind string
+	// Role is the H.239 role of an extended capability (RolePresentation, RoleLive), else 0.
+	Role int
+}
+
+// Presentation reports whether v is H.264 in the H.239 presentation role.
+func (v Video) Presentation() bool {
+	return v.Kind == "extended" && v.H264 != nil && v.Role&RolePresentation != 0
 }
 
 // decodeVideo decodes a VideoCapability. Capabilities other than H.264 are skipped when they can
@@ -343,8 +351,13 @@ func decodeVideo(r *per.Reader) (Video, error) {
 				}
 			})
 			return v, r.Err()
-		case 1:
-			return Video{Kind: "extended"}, nil // H.239 roles
+		case 1: // extendedVideoCapability: H.239 roles
+			// One that does not decode is still an extended capability, which can be refused.
+			s := per.NewReader(enc)
+			if v := decodeExtendedVideo(s); s.Err() == nil {
+				return v, nil
+			}
+			return Video{Kind: "extended"}, nil
 		}
 		return Video{Kind: "unknown"}, nil
 	}
@@ -395,6 +408,10 @@ func decodeVideo(r *per.Reader) (Video, error) {
 func (v Video) encode(w *per.Writer) {
 	if v.H264 == nil {
 		panic("h245: only H.264 video can be encoded")
+	}
+	if v.Kind == "extended" {
+		encodeExtendedVideo(w, *v.H264, v.Role)
+		return
 	}
 	v.H264.encode(w)
 }

@@ -534,6 +534,19 @@ func (c *contentPort) OnFloor(fn func(granted bool)) {
 // Video is the presentation stream.
 func (c *contentPort) Video() *videoPort { return c.video }
 
+// startDirect starts the presentation stream from a configuration negotiated by another
+// protocol (H.323, H.239), or applies it to the running stream.
+func (c *contentPort) startDirect(conf *VideoConfig) error {
+	if c.video.started() {
+		c.video.update(conf)
+		return nil
+	}
+	return c.video.start(conf)
+}
+
+// SetFloor sets whether the endpoint shares, when floor control is another protocol's (H.239).
+func (c *contentPort) SetFloor(granted bool) { c.setFloor(granted) }
+
 func (c *contentPort) Close() {
 	c.mu.Lock()
 	if c.closed {

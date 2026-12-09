@@ -58,6 +58,8 @@ type H323Caller struct {
 	EndpointID  string
 	Extension   string
 	DisplayName string
+	// ContentSharing is set when the endpoint's account may share content (H.239) into meetings.
+	ContentSharing bool
 }
 
 // H323Directory is the gatekeeper, as calls see it.
@@ -261,6 +263,10 @@ type h323Call struct {
 	project    string
 	pbx        *pbxCall // set for a call to a registered extension
 	video      callVideo
+	content    callContent // publishes the endpoint's presentation while it shares
+	// contentAllowed is set for a registered endpoint calling a meeting whose account may share
+	// content (H.239).
+	contentAllowed bool
 }
 
 // EndCall ends the call from the room (lk.sip.EndCall).
@@ -358,6 +364,7 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	log.Infow("processing H.323 call", "fastStart", len(s.FastStart), "h245Tunneling", s.Tunneling, "extensionCall", pbx != nil, "registered", registered)
 
 	h := cm.newH323Call(c, id, log, caller, dest, registered, pbx)
+	h.contentAllowed = registered && pbx == nil && caller.ContentSharing
 	if err := h.run(ctx); err != nil {
 		log.Infow("H.323 call failed", "error", err.Error())
 	}
@@ -577,7 +584,7 @@ func (h *h323Call) run(ctx context.Context) error {
 		h.reject(-1, q931.CauseTemporaryFailure, stats.ServerError("no-codecs"))
 		return errors.New("no H.323 codec enabled")
 	}
-	mp, err := cm.newH323MediaPort(h.log, h.mon, &h.stats, mconf, videoOptions(cm.conf, disp.FeatureFlags))
+	mp, err := cm.newH323MediaPort(h.log, h.mon, &h.stats, mconf, withContent(videoOptions(cm.conf, disp.FeatureFlags), cm.conf, h.contentAllowed))
 	if err != nil {
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ServerError("media-port"))
 		return err
@@ -657,6 +664,7 @@ func (h *h323Call) run(ctx context.Context) error {
 	})
 	h.log.Infow("H.323 call connected to room")
 	go h323StartVideo(ctx, h.log, h.media, h.lkRoom, &h.video, h.c)
+	h.content.connect(h.log, h.media, h.lkRoom)
 	return h.wait(ctx, roomDTMF)
 }
 
@@ -728,6 +736,7 @@ func (h *h323Call) answer(ctx context.Context, codecs []h245.AudioCodec) error {
 	if err != nil {
 		return err
 	}
+	h323FollowContent(h.log, h.media, h.c)
 	m, err := h.c.Answer(ctx, call.AnswerParams{LocalRTP: local, LocalRTCP: rtcp, Codecs: codecs, Video: h.cm.h323LocalVideo(h.media)})
 	if err != nil {
 		return err
@@ -863,6 +872,7 @@ func (h *h323Call) close(end EndCall) {
 	h.mon.CallTerminate(end.Term)
 	h.c.Hangup()
 	h.video.close()
+	h.content.close()
 	if h.lkRoom != nil {
 		_ = h.lkRoom.Close()
 	}
