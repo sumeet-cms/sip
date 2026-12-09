@@ -50,7 +50,10 @@ Room ─► layout "speaker": active speaker's H.264 track ─► SIP endpoint  
 
 Standards and endpoint behaviour supported:
 
-- **H.264:** packetization modes 1 and 0, Constrained Baseline, level and `max-fs` handling (RFC 6184).
+- **H.264:** High, Main and Constrained Baseline profiles in a configurable order of preference, packetization
+  modes 1 and 0, level and `max-fs` handling (RFC 6184), up to 1080p30.
+- **Adaptation:** what each endpoint is sent follows its network: the bitrate from packet loss, TMMBR/REMB and
+  H.245 flow control, then the resolution (1080p, 720p, 432p, 360p, 180p).
 - **RTCP:** on its own port (port + 1), which Cisco CE uses, or muxed with RTP (`rtcp-mux`, RFC 5761).
 - **Keyframe requests:** PLI and FIR (RFC 4585, RFC 5104), plus SIP INFO fast update for legacy Polycom and Tandberg.
 - **Bandwidth:** `b=AS` / `b=TIAS` are sent and honoured.
@@ -158,7 +161,10 @@ logging:
 # --- Video (new) ---
 video:
   enabled: true                   # off by default
-  max_bitrate_kbps: 2048          # most video we ask SIP endpoints to send (b=AS / b=TIAS)
+  max_bitrate_kbps: 4096          # most video we ask endpoints to send (b=AS / b=TIAS), and send them
+  codecs: [h264-high, h264-main, h264-baseline]   # preference order
+  max_resolution: 1080p           # 1080p (default) or 720p
+  adaptation: true                # adapt bitrate, then resolution, to each endpoint's network
   layout: auto                    # "auto" (default), "speaker" or "grid" (auto and grid need the composite image)
   composite:                      # used by "grid", and for mode-0-only endpoints
     width: 1280                   # size of the composed picture (default 1280x720)
@@ -166,6 +172,7 @@ video:
     fps: 15                       # default 15; 30 roughly doubles encoder CPU
     hw_accel: auto                # auto | vaapi | nvenc | none
     max_tiles: 9                  # most tiles in the grid (default 9); more people: "+N" tile
+    max_1080p_outputs: 2          # 1080p grid encodes per node (with a 1920x1080 canvas); others get 720p
 ```
 
 ### 4.2 Video options
@@ -173,9 +180,13 @@ video:
 | Key | Default | Meaning |
 |---|---|---|
 | `video.enabled` | `false` | Offer and accept H.264 video on SIP calls. When `false`, nothing about calls changes. |
-| `video.max_bitrate_kbps` | `2048` | The most video bitrate we ask the SIP endpoint to send us, advertised as `b=AS` and `b=TIAS`. Composed video sent to an endpoint is also capped by this value and by the endpoint's own `b=TIAS`. |
+| `video.max_bitrate_kbps` | `4096` (`2048` with `max_resolution: 720p`) | The most video bitrate we ask the SIP endpoint to send us, advertised as `b=AS` and `b=TIAS` (H.323: `maxBitRate`). Video sent to an endpoint is also capped by this value and by the endpoint's own `b=TIAS`. 1080p needs at least 2500. |
+| `video.codecs` | `[h264-high, h264-main, h264-baseline]` | The H.264 profiles we accept, most preferred first. Our offer lists them in this order (High as payload type 98, Main 100, Constrained Baseline 96, and Constrained Baseline in packetization mode 0 as 97). When an endpoint offers several, packetization mode 1 goes first (only it can take forwarded video), then this order, then the endpoint's. A profile left out is never used. `h265` is rejected for now. |
+| `video.max_resolution` | `1080p` | The largest picture we accept from endpoints and send them: `1080p` (level 4.0, `max-fs=8160`) or `720p` (level 3.1, `max-fs=3600`). |
+| `video.adaptation` | `true` | Adapt what each endpoint is sent to its network. The bitrate drops with packet loss above 10%, holds between 2 and 10%, and rises 8% per receiver report once loss has stayed under 2% for 10 s; TMMBR, REMB, `b=TIAS` and H.245 `maxBitRate`/flow control cap it at once. When the bitrate stays below a resolution's minimum for 4 s, the next resolution down is sent (1080p ≥ 2500 kbps, 720p ≥ 1000, 432p ≥ 600, 360p ≥ 300, then 180p); it steps back up after 15 s above the next one's minimum plus 15%. Forwarded video changes simulcast layer; the grid switches encoder at a keyframe. `false` keeps the bitrate and size fixed at what was negotiated. |
 | `video.layout` | `auto` | `speaker`: the active speaker's camera, forwarded without transcoding. `grid`: all cameras composed into one picture; needs the composite image, and falls back to `speaker` otherwise. `auto`: `speaker` in a 1:1 call, meaning 2 people in the room in any mix: SIP↔SIP, SIP↔H.323, H.323↔H.323, or an endpoint with one WebRTC user. `grid` while 3 or more people are in the room. People are SIP/H.323 endpoints and regular WebRTC users (browser or app, camera on or off); agents, egress and ingress don't count. In a 1:1 with a WebRTC user whose camera is VP8/VP9, that one camera is still transcoded, because endpoints take only H.264. Switches happen at keyframes, and the grid stops 30 s after it was last shown. Needs the composite image (otherwise it is `speaker`). Unknown values mean `speaker`. |
-| `video.composite.width` / `height` | `1280` / `720` | Size of the composed picture. Each endpoint gets it scaled to what it can receive: 1280×720, 768×432, 640×360 or 320×180, depending on its `max-fs` or level. |
+| `video.composite.width` / `height` | `1280` / `720` | Size of the composed picture; `1920` / `1080` allows a 1080p grid. Each endpoint gets it scaled to what it can receive and its bitrate carries: 1920×1080, 1280×720, 768×432, 640×360 or 320×180. It is encoded in the profile the endpoint negotiated (High, Main or Constrained Baseline). |
+| `video.composite.max_1080p_outputs` | `2` | With a 1920×1080 composite, the most endpoints a node sends the grid to at 1080p at once; further ones get 720p. Negative: none. It guards CPU-only nodes. |
 | `video.composite.fps` | `15` | Frame rate of the grid. |
 | `video.composite.max_tiles` | `9` | Most tiles in the grid (at least 2). Every SIP/H.323 endpoint and WebRTC user gets a tile, camera on or off; agents get one only with a camera on. Each tile shows the participant's name at the bottom left; a tile whose camera is off shows their initials in the centre. With more participants than tiles, the last tile shows "+N" and the others go to the most recent speakers: someone without a tile who speaks takes, in place, the tile of whoever spoke least recently (at most one swap every 2 s). Cameras of participants without a tile aren't decoded. |
 | `video.composite.hw_accel` | `auto` | `auto` uses VA-API (if `/dev/dri/renderD128` exists) or NVENC (if the plugin loads), otherwise x264. `none` forces software. Mode-0 endpoints always use x264, since hardware encoders can't limit slice size. |
@@ -539,7 +550,8 @@ Percentages are of one core:
 | 3 | 2 | 29% |
 | 10 | 2 | 32% |
 
-A 1280×720 composite has not been measured yet; it costs several times more than 640×360. Measure on your
+A 1280×720 or 1920×1080 composite has not been measured yet; 720p costs several times more than 640×360,
+and 1080p about 2.25 times 720p. On CPU-only nodes keep `max_1080p_outputs` low until measured. Measure on your
 own hardware before committing to capacity. Re-run the measurement in the dev image with:
 
 ```bash
@@ -643,13 +655,18 @@ registrar:
   room_prefix: "ext-"
   ringing_timeout: 45s             # how long the callee's devices ring
   auth:
-    mode: accept_all               # see 12.3
+    mode: accept_all               # accept_all (testing) or http (the API server's accounts): see 12.3
+    # with mode http:
+    # url: http://127.0.0.1:8000/internal/registrar/v1/lookup   # the default
+    # token: ...                   # or the DAAKIA_REGISTRAR_TOKEN environment variable (which wins)
+    # timeout: 3s
+    # stale_ttl: 10m               # use an account's last answer this long while the API server is down
   nonce_ttl: 5m
   failed_auth: {max: 10, window: 1m, ban: 10m}   # per source IP and per username
 ```
 
-Endpoint settings: register to `crc.daakia.ai` (or the VM's IP) as user `1001`, with any password while
-`auth.mode` is `accept_all`. TLS on 5061 is recommended where endpoints support it, since digest over UDP
+Endpoint settings: register to `crc.daakia.ai` (or the VM's IP) as user `1001`, with the extension's password
+from the API server (`auth.mode: http`), or any password while `auth.mode` is `accept_all`. TLS on 5061 is recommended where endpoints support it, since digest over UDP
 shows usernames on the wire.
 
 ### 12.3 Authentication
@@ -657,14 +674,42 @@ shows usernames on the wire.
 - **`accept_all`** (default): every REGISTER is challenged (401) and every call from an endpoint (407), and
   any credentials are accepted. The username becomes the extension. **Anyone can register any extension**:
   use it only for testing, or behind a firewall.
-- **`http`** (planned, **not implemented yet**: with `mode: http` every registration is refused, SIP with 503
-  and H.323 with RRJ): the registrar will ask an account service. The same service will authenticate SIP
-  (`method` REGISTER/INVITE) and H.323 (`method` RRQ) endpoints. The interface and its JSON contract are in
-  `pkg/registrar/auth.go`:
-  - Request: `{"username", "realm", "device_id", "source_ip", "user_agent", "method"}`.
-  - Response: `{"allowed", "extension", "display_name", "ha1_md5", "ha1_sha256"}`, or `"password"`.
-  - HA1 values let the service keep passwords out of the SIP nodes. H.323 accounts need `"password"`: H.235
-    tokens are keyed with the password itself.
+- **`http`**: the API server's extensions. Every REGISTER, every call from a registered SIP endpoint
+  (`INVITE`), and every H.323 registration and keepalive (`RRQ`) is looked up with
+  `POST <url>`, `Authorization: Bearer <token>`:
+  - Request: `{"username", "realm", "method", "device_id", "source_ip", "user_agent"}`. `realm` is always
+    `registrar.domain`, the realm endpoints are challenged with.
+  - The digest and H.235 checks stay on the SIP node:
+    - SIP answers carry `ha1_md5` and `ha1_sha256` (`hex(H(username:realm:password))`), never the password.
+    - H.323 answers (`RRQ`) also carry `password`, because H.235 tokens are keyed with it.
+    - The answer's `extension` and `display_name` are what the endpoint registers as.
+
+  How each answer is treated:
+
+  | API server answer | Result |
+  |---|---|
+  | 200 `{"allowed": true, ...}` | The endpoint's credentials are checked against it. |
+  | 404 `{"allowed": false}` (unknown or removed extension) | Refused. Counts toward `failed_auth` bans. |
+  | 503 (the stored password can't be decrypted) | Refused (SIP 403, H.323 RRJ). Logged as needing a password reset. Doesn't count toward bans. |
+  | 401 (bad token), 422, a 404 without `allowed`, another status, a timeout, no connection | An error, logged with the cause. The account's last successful answer is used for `stale_ttl` (10 minutes by default; negative: never). Without one, SIP gets 503 and H.323 gets RRJ "resource unavailable". |
+
+  While the API server answers, it is always asked, so a password reset or a removal applies to the next
+  REGISTER or RRQ.
+- **Prerequisites for `http`:**
+  - **On the API server:** `DAAKIA_ONPREM=true` and `DAAKIA_REGISTRAR_TOKEN` (32 or more characters). Without
+    them every lookup is a 404, which the gateway logs as "is the lookup route enabled".
+  - **On the gateway:** the same token in `registrar.auth.token` or `DAAKIA_REGISTRAR_TOKEN`. The gateway won't
+    start in `http` mode without a token.
+  - **Realm:** `registrar.domain` must be the realm the API server's HA1 values are computed with.
+  - **Network:** the lookup route is only reachable from the API server's host (nginx doesn't forward it), so
+    the gateway runs on that host or calls it on an internal address.
+
+  Check the token from the gateway host:
+
+  ```bash
+  curl -s http://127.0.0.1:8000/internal/registrar/v1/lookup -H "Authorization: Bearer $DAAKIA_REGISTRAR_TOKEN" \
+    -H 'Content-Type: application/json' -d '{"username":"1001","realm":"crc.daakia.ai","method":"REGISTER"}'
+  ```
 - Digest offers MD5, then SHA-256 (RFC 8760), with `qop=auth`. Nonces are signed with a key derived from
   `api_secret`, so any node can check them. Expired nonces get `stale=true`, and replayed nonce counts are
   refused.
@@ -767,12 +812,13 @@ RAS address (`use_external_ip` / `nat_1_to_1_ip` apply).
 **Authentication** uses `registrar.auth` and `registrar.failed_auth`, like SIP:
 
 - **`accept_all`**: every endpoint is accepted, password tokens or not. Anyone can register any extension.
-- **With an account service**, every RRQ (and keepalive) must carry an H.235 password token:
+- **With `auth.mode: http`** (the API server's extensions, 12.3), every RRQ (and keepalive) must carry an H.235
+  password token, and its username (the H.323 ID or Annex D sender ID) must be the API server's extension:
   - **MD5** (`cryptoEPPwdHash`, often just "H.235 password"): the username is the token's alias.
   - **H.235.1 / Annex D** (HMAC-SHA1-96 over the message): the username is the token's sender ID. Our RCF and
     UCF are signed back with the same password.
 
-  The account service must return the plain `password` for H.323 accounts (method `RRQ`): H.235 tokens cannot be
+  The API server returns the plain `password` for H.323 accounts (method `RRQ`): H.235 tokens cannot be
   checked against HA1 values. Tokens older or newer than `timestamp_window` are refused (keep endpoint clocks on
   NTP), and a token seen from another address than the one that first sent it is refused as a replay. Failures
   count toward the same bans as SIP.
@@ -961,18 +1007,20 @@ endpoint or room calling its extension).
 
 How it is negotiated (H.245, next to audio, never delaying or failing it):
 
-- **Codec:** H.264 only (H.241). Our capability set says we receive H.264 Baseline or High up to level 4.0, at
-  most `video.max_bitrate_kbps`. Endpoints without H.264 (H.261/H.263 only) stay audio-only.
-- **Our channel** opens once the endpoint's capabilities are known: Constrained Baseline, level 3.1 at most (720p),
-  capped by its level, frame size and bit rate; packetization mode 1, or mode 0 when that is all it receives
+- **Codec:** H.264 only (H.241). Our capability set says we receive the profiles of `video.codecs` (always
+  Baseline too) up to the level of `video.max_resolution` (4.0 for 1080p, 3.1 for 720p), at most
+  `video.max_bitrate_kbps`. Endpoints without H.264 (H.261/H.263 only) stay audio-only.
+- **Our channel** opens once the endpoint's capabilities are known. Among its H.264 capabilities (it may list
+  several), the one with our most preferred profile is used: one profile, capped by that capability's level,
+  frame size and bit rate; packetization mode 1, or mode 0 (Constrained Baseline) when that is all it receives
   or it refuses mode 1. Mode-0 endpoints get the composed picture, as for SIP.
 - **Its channel** is accepted when it is H.264. A second video channel (content, H.239) is refused; the call
   continues with main video.
 - **Keyframes:** a keyframe needed from the endpoint (a new subscriber, packet loss) is asked with an H.245
   `videoFastUpdatePicture` command (and RTCP PLI). Its fast update commands reach the room's publishers or the
   grid encoder as keyframe requests.
-- **Bit rate:** a `flowControlCommand` from the endpoint lowers the bit rate the composed picture is encoded at,
-  when it comes before video starts.
+- **Bit rate:** a `flowControlCommand` or a new capability set from the endpoint changes the bit rate we send
+  at any time in the call, through the same adaptation as SIP's TMMBR.
 
 ### 12.11 Echo test (connectivity check)
 

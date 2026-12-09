@@ -1004,6 +1004,16 @@ func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error
 		if spec.PacketizationMode == 0 {
 			// Single NAL unit mode: every slice must fit one RTP packet.
 			_ = enc.SetProperty("option-string", fmt.Sprintf("slice-max-size=%d", rtpMTU-100))
+		} else {
+			// ultrafast turns off what Main and High add: CABAC (about 10-15% fewer bits for
+			// the same picture) and, for High, the 8x8 transform. Both are cheap next to the
+			// motion search ultrafast saves on. x264 labels the stream by the tools it uses.
+			switch spec.Profile {
+			case ProfileHigh:
+				_ = enc.SetProperty("option-string", "cabac=1:8x8dct=1")
+			case ProfileMain:
+				_ = enc.SetProperty("option-string", "cabac=1")
+			}
 		}
 	case "openh264enc":
 		_ = enc.SetProperty("bitrate", uint(spec.BitrateKbps*1000))
@@ -1018,7 +1028,11 @@ func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error
 		_ = enc.SetProperty("zerolatency", true)
 		enc.SetArg("preset", "low-latency-hq")
 	}
-	encCaps, err := capsFilter("video/x-h264,profile=constrained-baseline")
+	profile := spec.Profile
+	if encName == "openh264enc" {
+		profile = ProfileConstrainedBaseline // the only profile it encodes
+	}
+	encCaps, err := capsFilter("video/x-h264,profile=" + profile)
 	if err != nil {
 		return nil, err
 	}

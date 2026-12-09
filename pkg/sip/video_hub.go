@@ -86,6 +86,10 @@ func (r *videoHubs) acquire(log logger.Logger, target videoHubTarget, mconf vide
 			views:  make(map[videomix.View]int),
 			done:   make(chan struct{}),
 		}
+		h.canvasW, h.canvasH = mconf.Width, mconf.Height
+		if h.canvasW <= 0 || h.canvasH <= 0 {
+			h.canvasW, h.canvasH = 1280, 720 // videomix's default
+		}
 		mconf.Log = log
 		// Who is on a grid tile decides which cameras are decoded.
 		mconf.OnLayout = h.refresh
@@ -155,6 +159,8 @@ type videoHub struct {
 	target videoHubTarget
 	mixer  videomix.Mixer
 	refs   int // guarded by videoHubs.mu
+	// canvasW and canvasH are the composed picture's size: outputs are at most that.
+	canvasW, canvasH int
 
 	mu     sync.Mutex
 	room   hubRoom
@@ -479,6 +485,11 @@ func (h *videoHub) ready(view videomix.View) bool {
 
 // addOutput subscribes a call to one of the hub's composed pictures. The hub decodes only the
 // tracks its views show: every track for a grid, one track for a solo view.
+// canvasFits reports whether the hub's picture is as large as spec: the mixer clamps larger ones.
+func (h *videoHub) canvasFits(spec videomix.OutputSpec) bool {
+	return spec.Width <= h.canvasW && spec.Height <= h.canvasH
+}
+
 func (h *videoHub) addOutput(spec videomix.OutputSpec, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, error) {
 	out, err := h.mixer.AddOutput(spec, view, onPacket)
 	if err != nil {
@@ -725,26 +736,16 @@ func (h *videoHub) askUntilDecoded(sid string, in videomix.Input, base uint64, p
 	}
 }
 
-// compositeSpec maps what a SIP endpoint negotiated to a mixer output.
-func compositeSpec(conf *VideoConfig, maxKbps int) videomix.OutputSpec {
-	fs := conf.Params.MaxFS
-	if fs == 0 {
-		fs = h264LevelMaxFS[conf.Params.Level()]
+// compositeSpec maps what a SIP endpoint negotiated to a mixer output at the start of a call: the
+// largest tier it decodes (and our max_resolution allows) that its bitrate carries. It also returns
+// that tier and the top tier, for the rate controller.
+func compositeSpec(conf *VideoConfig, opts *VideoOptions) (spec videomix.OutputSpec, tier, top int) {
+	var maxRes VideoResolution
+	if opts != nil {
+		maxRes = opts.MaxResolution
 	}
-	var w, h int
-	switch {
-	case fs >= 3600: // 1280x720 = 3600 macroblocks
-		w, h = 1280, 720
-	case fs >= 1296: // 768x432
-		w, h = 768, 432
-	case fs >= 920: // 640x368 (360 rounded up to whole macroblocks)
-		w, h = 640, 360
-	default:
-		w, h = 320, 180
-	}
-	kbps := maxKbps
-	if conf.PeerBitrate > 0 {
-		kbps = min(kbps, int(conf.PeerBitrate/1000))
-	}
-	return videomix.OutputSpec{Width: w, Height: h, BitrateKbps: kbps, PacketizationMode: conf.Params.PacketizationMode}
+	kbps := startKbps(conf, opts.bitrateKbps())
+	top = topTier(conf, maxRes)
+	tier = tierFor(top, kbps)
+	return specForTier(conf, tier, kbps), tier, top
 }

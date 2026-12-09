@@ -43,8 +43,11 @@ type LocalVideo struct {
 	RTP, RTCP netip.AddrPort
 	// Receive is what we announce we receive.
 	Receive h245.H264
-	// Send caps what we send (profile, level, bit rate), below what the remote receives.
+	// Send caps what we send (profiles, level, bit rate), below what the remote receives.
 	Send h245.H264
+	// Prefer lists the H.241 profile bits we send, most preferred first. Empty means Baseline only.
+	// Our channel carries the first one the remote receives (and Send.Profiles allows).
+	Prefer []int
 }
 
 // VideoMedia is the negotiated video of a call.
@@ -64,6 +67,8 @@ type VideoMedia struct {
 	PeerReceive h245.H264
 	// PeerSends is what the remote's channel carries.
 	PeerSends h245.H264
+	// Sent is what our channel carries: one profile, level and limits within PeerReceive.
+	Sent h245.H264
 	// MaxBitRate is the most we may send in bit/s: the remote's limits (0: none).
 	MaxBitRate int
 }
@@ -77,6 +82,7 @@ type videoState struct {
 	ourAck     *h245.OpenLogicalChannelAck
 	remoteOLC  *h245.OpenLogicalChannel
 	flowLimit  int
+	lastRate   int // the send bit rate last reported to onBitRate
 	settled    chan struct{}
 }
 
@@ -86,12 +92,45 @@ func (s *h245Session) isVideoChannel(ch uint16) bool {
 	return ch != 0 && ch == s.video.ourChannel
 }
 
-// remoteH264Locked is the H.264 the remote receives, if its capability set says.
+// remoteH264Locked is the H.264 capability of the remote's we send to, if its capability set
+// lists any: the one with our most preferred profile (see pickRemoteH264).
 func (s *h245Session) remoteH264Locked() (h245.H264, bool) {
+	c, _, ok := s.pickRemoteH264Locked()
+	return c, ok
+}
+
+// pickRemoteH264Locked chooses among the remote's H.264 capabilities: the first, in our order of
+// preference, that receives a profile we send. It returns the capability and that profile's bit.
+// A remote whose capabilities name no profile we prefer gets its first capability, in Baseline.
+func (s *h245Session) pickRemoteH264Locked() (h245.H264, int, bool) {
 	if s.remoteTCS == nil || len(s.remoteTCS.Video) == 0 {
-		return h245.H264{}, false
+		return h245.H264{}, 0, false
 	}
-	return s.remoteTCS.Video[0], true
+	caps := s.remoteTCS.Video
+	var (
+		prefer  []int
+		allowed = h245.H264ProfileBaseline
+	)
+	if s.local != nil && s.local.Video != nil {
+		prefer = s.local.Video.Prefer
+		if p := s.local.Video.Send.Profiles; p != 0 {
+			allowed = p
+		}
+	}
+	if len(prefer) == 0 {
+		prefer = []int{h245.H264ProfileBaseline}
+	}
+	for _, bit := range prefer {
+		if allowed&bit == 0 {
+			continue
+		}
+		for _, c := range caps {
+			if c.Profiles&bit != 0 {
+				return c, bit, true
+			}
+		}
+	}
+	return caps[0], h245.H264ProfileBaseline, true
 }
 
 // maybeOpenVideoLocked opens our video channel once we know the remote receives H.264.
@@ -112,9 +151,18 @@ func (s *h245Session) maybeOpenVideoLocked() [][]byte {
 
 // openVideoLocked opens our video channel: what we send, within what the remote receives.
 func (s *h245Session) openVideoLocked(channel uint16, mode int) []byte {
-	peer, _ := s.remoteH264Locked()
+	peer, profile, _ := s.pickRemoteH264Locked()
+	if mode == 0 && profile != h245.H264ProfileBaseline {
+		// Mode 0 endpoints are the oldest: keep to what all decode, if the remote receives it.
+		for _, c := range s.remoteTCS.Video {
+			if c.Profiles&h245.H264ProfileBaseline != 0 {
+				peer, profile = c, h245.H264ProfileBaseline
+				break
+			}
+		}
+	}
 	send := s.local.Video.Send
-	send.Profiles = h245.H264ProfileBaseline
+	send.Profiles = profile
 	if peer.Level > 0 && peer.Level < send.Level {
 		send.Level = peer.Level
 	}
@@ -197,6 +245,32 @@ func (s *h245Session) onFlowControl(channel uint16, fc *h245.FlowControl) {
 	s.log.Debugw("flow control", "channel", channel, "maxBitRate", fc.MaxBitRate)
 	if channel == s.video.ourChannel {
 		s.video.flowLimit = fc.MaxBitRate
+		s.bitRateChangedLocked()
+	}
+}
+
+// bitRateChangedLocked tells onBitRate the most we may send now, if it changed: flow control or
+// a new capability set after video started, which waitVideo's result no longer reflects.
+// REQUIRES: s.mu held.
+func (s *h245Session) bitRateChangedLocked() {
+	if s.video.ourChannel == 0 {
+		return
+	}
+	rate := s.sendBitRateLocked()
+	if rate == s.video.lastRate {
+		return
+	}
+	s.video.lastRate = rate
+	if fn := s.onBitRate.Load(); fn != nil {
+		f := *fn
+		// The callback reaches the call's video, which must not run under s.mu. Calls may run in
+		// any order, so each reports the latest rate.
+		go func() {
+			s.mu.Lock()
+			r := s.video.lastRate
+			s.mu.Unlock()
+			f(r)
+		}()
 	}
 }
 
@@ -253,7 +327,9 @@ func (s *h245Session) videoMedia() *VideoMedia {
 	m.MaxBitRate = s.sendBitRateLocked()
 	if m.Sends {
 		m.Remote, m.RemoteRTCP = v.ourAck.MediaChannel, v.ourAck.MediaControlChannel
+		m.Sent = v.ourSent
 	}
+	v.lastRate = m.MaxBitRate
 	if o := v.remoteOLC; o != nil {
 		m.PeerSends = *o.Forward.Video.H264
 		p := o.ForwardParams

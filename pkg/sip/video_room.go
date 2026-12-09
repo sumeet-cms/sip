@@ -129,9 +129,11 @@ type roomVideoOut struct {
 	log     logger.Logger
 	fw      *videoForwarder
 	quality livekit.VideoQuality
-	dwell   time.Duration
-	linger  time.Duration
-	now     func() time.Time
+	// tier is the resolution tier of forwarded cameras (index in videoTiers), or -1 for quality alone.
+	tier   int
+	dwell  time.Duration
+	linger time.Duration
+	now    func() time.Time
 
 	mu       sync.Mutex
 	tracks   map[string]*roomVideoTrack // by track SID
@@ -187,6 +189,7 @@ func newRoomVideoOut(log logger.Logger, out videoRTPWriter, quality livekit.Vide
 	v := &roomVideoOut{
 		log:            log.WithComponent("video-out"),
 		quality:        quality,
+		tier:           -1,
 		dwell:          defaultSpeakerDwell,
 		linger:         compositeLinger,
 		now:            time.Now,
@@ -199,6 +202,7 @@ func newRoomVideoOut(log logger.Logger, out videoRTPWriter, quality livekit.Vide
 	}
 	v.fw = newVideoForwarder(out, v.requestKeyframe, v.onSwitched)
 	v.fw.log = v.log
+	v.fw.onUndecodable = v.markUndecodable
 	return v
 }
 
@@ -228,6 +232,24 @@ func (v *roomVideoOut) addTrack(pub remoteVideoPub, identity string) {
 	}
 	v.tracks[sid] = &roomVideoTrack{pub: pub, identity: identity, source: src, forwardable: fwd, composable: composable, muted: pub.IsMuted()}
 	v.order = append(v.order, sid)
+	v.selectLocked()
+}
+
+// markUndecodable records that a camera's stream needs a decoder the endpoint lacks (a High
+// profile stream to a Constrained Baseline endpoint): it is shown transcoded from now on.
+func (v *roomVideoOut) markUndecodable(sid string) {
+	v.mu.Lock()
+	defer v.unlock()
+	t := v.tracks[sid]
+	if v.closed || t == nil || !t.forwardable {
+		return
+	}
+	t.forwardable = false
+	if v.target == sid {
+		// Re-select: the target now shows through its solo view (or another camera without
+		// composition).
+		v.target = ""
+	}
 	v.selectLocked()
 }
 
@@ -495,7 +517,7 @@ func (v *roomVideoOut) switchLocked(target string, now time.Time) {
 	}
 	subscribe := !t.subscribed
 	t.subscribed = true
-	pub, quality, identity := t.pub, v.quality, t.identity
+	pub, quality, tier, identity := t.pub, v.quality, v.tier, t.identity
 	v.later(func() {
 		if subscribe {
 			if err := pub.SetSubscribed(true); err != nil {
@@ -504,12 +526,45 @@ func (v *roomVideoOut) switchLocked(target string, now time.Time) {
 				return
 			}
 		}
-		if err := pub.SetVideoQuality(quality); err != nil {
-			v.log.Debugw("cannot set video quality", "trackID", target, "error", err)
-		}
+		v.applyLayer(pub, quality, tier)
 		v.log.Infow("switching SIP video", "trackID", target, "participant", identity)
 		v.fw.SetSource(target)
 	})
+}
+
+// videoDimensionsSetter is implemented by *lksdk.RemoteTrackPublication: it asks the SFU for the
+// simulcast layer closest to a size, which tells 1080p and 720p layers apart (both are "high").
+type videoDimensionsSetter interface {
+	SetVideoDimensions(width, height uint32)
+}
+
+// applyLayer asks the SFU for the layer of a tier (or a quality, without one).
+func (v *roomVideoOut) applyLayer(pub remoteVideoPub, quality livekit.VideoQuality, tier int) {
+	if ds, ok := pub.(videoDimensionsSetter); ok && tier >= 0 {
+		t := videoTiers[tier]
+		ds.SetVideoDimensions(uint32(t.Width), uint32(t.Height))
+	}
+	if err := pub.SetVideoQuality(quality); err != nil {
+		v.log.Debugw("cannot set video quality", "trackID", pub.SID(), "error", err)
+	}
+}
+
+// setTier changes the resolution tier of forwarded cameras (the rate controller moved): the
+// camera on screen gets the new layer at once, the next ones when switched to. The SFU sends a
+// keyframe at a layer switch.
+func (v *roomVideoOut) setTier(tier int) {
+	v.mu.Lock()
+	defer v.unlock()
+	if v.closed || tier < 0 || tier >= len(videoTiers) {
+		return
+	}
+	v.tier, v.quality = tier, videoTiers[tier].Quality
+	t := v.tracks[v.target]
+	if t == nil || !t.forwardable || !t.subscribed {
+		return
+	}
+	pub, quality := t.pub, v.quality
+	v.later(func() { v.applyLayer(pub, quality, tier) })
 }
 
 // showComposite starts the composed picture src if needed and points the forwarder at it, unless
@@ -781,20 +836,23 @@ var h264LevelMaxFS = map[byte]int{
 	30: 1620, 31: 3600, 32: 5120, 40: 8192, 41: 8192, 42: 8704, 50: 22080, 51: 36864, 52: 36864,
 }
 
-// videoQualityFor picks the simulcast layer to forward to a SIP endpoint from what it can receive:
-// its max-fs (or level) and bandwidth. LiveKit layers are roughly 720p, 360p and 180p.
-func videoQualityFor(conf *VideoConfig) livekit.VideoQuality {
-	fs := conf.Params.MaxFS
-	if fs == 0 {
-		fs = h264LevelMaxFS[conf.Params.Level()]
+// videoTierFor picks the tier of room video forwarded to a SIP endpoint from what it can receive:
+// its max-fs (or level), our max_resolution and its bandwidth. It also returns the top tier.
+func videoTierFor(conf *VideoConfig, opts *VideoOptions) (tier, top int) {
+	var maxRes VideoResolution
+	if opts != nil {
+		maxRes = opts.MaxResolution
 	}
-	br := conf.PeerBitrate
-	switch {
-	case fs >= 3600 && (br == 0 || br >= 1_000_000): // 1280x720
-		return livekit.VideoQuality_HIGH
-	case fs >= 900 && (br == 0 || br >= 300_000): // 640x360
-		return livekit.VideoQuality_MEDIUM
-	default:
-		return livekit.VideoQuality_LOW
+	top = topTier(conf, maxRes)
+	kbps := 0
+	if conf.PeerBitrate > 0 {
+		kbps = int(conf.PeerBitrate / 1000)
 	}
+	return tierFor(top, kbps), top
+}
+
+// videoQualityFor is the simulcast layer of videoTierFor.
+func videoQualityFor(conf *VideoConfig, opts *VideoOptions) livekit.VideoQuality {
+	tier, _ := videoTierFor(conf, opts)
+	return videoTiers[tier].Quality
 }

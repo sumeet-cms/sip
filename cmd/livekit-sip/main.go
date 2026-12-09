@@ -139,7 +139,14 @@ func runService(ctx context.Context, c *cli.Command) error {
 		if sipgotransport.TCPReadTimeout != 0 && sipgotransport.TCPReadTimeout < idle {
 			sipgotransport.TCPReadTimeout = idle
 		}
-		log.Infow("SIP registrar enabled", "domain", conf.Registrar.Domain, "aliases", conf.Registrar.Aliases, "authMode", conf.Registrar.Auth.Mode)
+		authLog := []any{"domain", conf.Registrar.Domain, "aliases", conf.Registrar.Aliases, "authMode", conf.Registrar.Auth.Mode}
+		if conf.Registrar.Auth.Mode == config.RegistrarAuthHTTP {
+			authLog = append(authLog, "authURL", conf.Registrar.Auth.URL, "staleTTL", conf.Registrar.Auth.StaleTTL)
+			if len(conf.Registrar.Auth.Token) < 32 {
+				log.Warnw("registrar.auth.token is shorter than 32 characters: the API server refuses such tokens", nil)
+			}
+		}
+		log.Infow("SIP registrar enabled", authLog...)
 	}
 	manager, err := sip.NewCallManager("", conf, log, mon, sealer, func(projectID string, _ *rpc.SIPCallObservability, _ *livekit.SIPCallInfo) sip.StateHandler {
 		return sip.NewRPCStateHandler(psrpcClient)

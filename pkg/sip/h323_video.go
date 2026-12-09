@@ -33,13 +33,30 @@ import (
 // H.245 fast update commands (and RTCP PLI), and its fast update commands reach the room as
 // keyframe requests.
 
-const (
-	// h323VideoReceiveLevel is the H.264 level we receive from endpoints: 3.1 (720p30), what room
-	// viewers and the grid show; the bit rate is capped by video.max_bitrate_kbps.
-	h323VideoReceiveLevel = 31
-	// h323VideoSendLevel is the most we send: 3.1 (720p30), what room cameras and the grid are.
-	h323VideoSendLevel = 31
-)
+// h323VideoLevel is the H.264 level (level_idc) we receive from endpoints and send them at most:
+// 4.0 (1080p30) or, with video.max_resolution 720p, 3.1 (720p30). The bit rate is capped by
+// video.max_bitrate_kbps.
+func h323VideoLevel(opts *VideoOptions) int {
+	return int(opts.limits().Level)
+}
+
+// h323Profiles maps our codec preference to H.241 profile bits: the union, and the order.
+func h323Profiles(opts *VideoOptions) (bits int, order []int) {
+	for _, p := range opts.codecs() {
+		var b int
+		switch p {
+		case H264ProfileHigh:
+			b = h245.H264ProfileHigh
+		case H264ProfileMain:
+			b = h245.H264ProfileMain
+		default:
+			b = h245.H264ProfileBaseline
+		}
+		bits |= b
+		order = append(order, b)
+	}
+	return bits, order
+}
 
 // h323LocalVideo is our side of an H.323 call's video, or nil when the call has no video port
 // (video disabled, or no port could be allocated).
@@ -54,19 +71,23 @@ func (cm *callManager) h323LocalVideo(media MediaPort) *call.LocalVideo {
 	}
 	bitrate := opts.bitrateKbps() * 1000
 	rtp := netip.AddrPortFrom(cm.sconf.MediaIP, uint16(port))
+	profiles, prefer := h323Profiles(opts)
+	level := h245.H241Level(h323VideoLevel(opts))
 	return &call.LocalVideo{
 		RTP:  rtp,
 		RTCP: netip.AddrPortFrom(rtp.Addr(), rtp.Port()+1),
 		Receive: h245.H264{
-			Profiles:   h245.H264ProfileBaseline | h245.H264ProfileHigh,
-			Level:      h245.H241Level(h323VideoReceiveLevel),
+			// Endpoints send what they like best among these: the room takes any profile as is.
+			Profiles:   profiles | h245.H264ProfileBaseline,
+			Level:      level,
 			MaxBitRate: bitrate,
 		},
 		Send: h245.H264{
-			Profiles:   h245.H264ProfileBaseline,
-			Level:      h245.H241Level(h323VideoSendLevel),
+			Profiles:   profiles,
+			Level:      level,
 			MaxBitRate: bitrate,
 		},
+		Prefer: prefer,
 	}
 }
 
@@ -75,14 +96,20 @@ func h323VideoConfig(vm *call.VideoMedia) *VideoConfig {
 	if vm == nil || !vm.Sends && !vm.Receives {
 		return nil
 	}
+	// What we send is what our channel was opened with: its one profile, and the level and limits
+	// lowered to the remote's. Without our channel, the remote's capability stands in.
+	sent := vm.PeerReceive
+	if vm.Sends && vm.Sent.Profiles != 0 {
+		sent = vm.Sent
+	}
 	conf := &VideoConfig{
 		PayloadType:        uint8(vm.SendPT),
 		ReceivePayloadType: uint8(vm.ReceivePT),
 		Params: H264Params{
-			ProfileLevelID:    vm.PeerReceive.ProfileLevelID(),
+			ProfileLevelID:    sent.ProfileLevelID(),
 			PacketizationMode: vm.PacketizationMode,
-			MaxFS:             vm.PeerReceive.MaxFS,
-			MaxMBPS:           vm.PeerReceive.MaxMBPS,
+			MaxFS:             sent.MaxFS,
+			MaxMBPS:           sent.MaxMBPS,
 		},
 		Remote:      vm.Remote,
 		RemoteRTCP:  vm.RemoteRTCP,
@@ -104,6 +131,7 @@ type h323Video interface {
 	Video(ctx context.Context, grace time.Duration) *call.VideoMedia
 	RequestVideoFastUpdate()
 	OnVideoFastUpdate(fn func())
+	OnVideoBitRate(fn func(bps int))
 }
 
 // h323StartVideo waits for the call's video to be negotiated, then connects it to the room as
@@ -143,10 +171,17 @@ func h323NegotiateVideo(ctx context.Context, log logger.Logger, media MediaPort,
 	log.Infow("H.323 video",
 		"sends", vm.Sends, "receives", vm.Receives,
 		"peerReceives", vm.PeerReceive.String(), "peerSends", vm.PeerSends.String(),
-		"packetizationMode", vm.PacketizationMode, "maxBitRate", vm.MaxBitRate)
+		"sent", vm.Sent.String(), "packetizationMode", vm.PacketizationMode, "maxBitRate", vm.MaxBitRate)
 	c.OnVideoFastUpdate(func() {
 		if v := media.Video(); v != nil {
 			v.KeyframeRequested()
+		}
+	})
+	// Flow control and new capability sets after this point lower (or raise) what we send.
+	c.OnVideoBitRate(func(bps int) {
+		if v := media.Video(); v != nil {
+			log.Infow("H.323 endpoint changed the video bit rate we may send", "bps", bps)
+			v.LimitBitrate("h245", bps/1000)
 		}
 	})
 	return true

@@ -277,8 +277,17 @@ func (r *Registrar) authenticate(ctx context.Context, log logger.Logger, req *si
 	res, err := r.auth.Lookup(lctx, areq)
 	cancel()
 	if err != nil {
-		log.Warnw("registrar account lookup failed", err)
+		log.Warnw("registrar account lookup failed", err, "method", areq.Method, "sourceIP", ip)
 		respond(tx, req, sip.StatusServiceUnavailable, "")
+		return authenticated{}, false
+	}
+	if res.Stale {
+		log.Infow("registrar account lookup unavailable: using its last answer", "method", areq.Method, "sourceIP", ip)
+	}
+	if !res.Allowed && res.NoPenalty {
+		// The account is broken, not the endpoint's credentials: refuse without a ban.
+		log.Warnw("SIP authentication refused", nil, "reason", res.Reason, "sourceIP", ip)
+		respond(tx, req, sip.StatusForbidden, "")
 		return authenticated{}, false
 	}
 	fail := func(why string) {

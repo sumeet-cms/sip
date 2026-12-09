@@ -410,11 +410,20 @@ func (s *Server) authenticate(ctx context.Context, log logger.Logger, tokens []h
 		Method:    "RRQ",
 	})
 	if err != nil {
-		log.Warnw("gatekeeper account lookup failed", err)
+		log.Warnw("gatekeeper account lookup failed", err, "username", out.username, "sourceIP", ip)
 		out.reject, out.lookupE = "account lookup failed", true
 		return out
 	}
+	if res.Stale {
+		log.Infow("gatekeeper account lookup unavailable: using its last answer", "username", out.username, "sourceIP", ip)
+	}
 	out.account = res
+	if !res.Allowed && res.NoPenalty {
+		// The account is broken, not the endpoint's credentials: refuse without a ban.
+		log.Warnw("H.323 authentication refused", nil, "reason", res.Reason, "username", out.username)
+		out.reject = "account unusable"
+		return out
+	}
 	fail := func(why string) authOutcome {
 		banned := s.reg.AuthFailed(ip, out.username)
 		log.Infow("H.323 authentication failed", "reason", why, "username", out.username, "mechanism", mechanismOf(cred), "banned", banned)

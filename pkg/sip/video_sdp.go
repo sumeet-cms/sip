@@ -36,17 +36,19 @@ import (
 
 const (
 	h264ClockRate = 90000
-	// Our offered payload types. Any dynamic type works; these match common SIP endpoints.
-	videoPTMode1 = 96
-	videoPTMode0 = 97
+	// Our offered payload types. Any dynamic type works; 96 and 97 (Constrained Baseline) match
+	// common SIP endpoints and are kept as they were before High and Main were offered.
+	videoPTMode1     = 96  // Constrained Baseline, packetization mode 1
+	videoPTMode0     = 97  // Constrained Baseline, packetization mode 0
+	videoPTHighMode1 = 98  // High, packetization mode 1
+	videoPTMainMode1 = 100 // Main, packetization mode 1
 	// Constrained Baseline, level 3.1: the profile browsers and LiveKit use by default (RFC 6184 §8.1).
 	defaultProfileLevelID = "42e01f"
-	// What peers may send us: 720p30 (RFC 6184 §8.1, max-fs/max-mbps). Room viewers and the grid
-	// are 720p; a 1080p stream would only cost the bridge a larger decode.
-	recvMaxFS   = 3600
-	recvMaxMBPS = 108000
 
-	defaultVideoBitrateKbps = 2048
+	// defaultVideoBitrateKbps is video.max_bitrate_kbps's default: enough for 1080p (whose tier
+	// starts at 2500 kbps), or with max_resolution 720p, for 720p.
+	defaultVideoBitrateKbps     = 4096
+	defaultVideoBitrateKbps720p = 2048
 )
 
 var errNoCommonVideoCodec = errors.New("no common video codec")
@@ -63,6 +65,65 @@ type VideoOptions struct {
 	Layout VideoLayout
 	// Mixer configures composed video.
 	Mixer videomix.Config
+	// Codecs is the H.264 profiles we accept, most preferred first. Empty means all, High first.
+	Codecs []H264Profile
+	// MaxResolution is the largest picture we accept and send. Zero means 1080p.
+	MaxResolution VideoResolution
+	// Adaptation turns on the per-endpoint bitrate and resolution controller.
+	Adaptation bool
+	// Max1080pOutputs caps the 1080p grid encodes of a node (negative: none).
+	Max1080pOutputs int
+}
+
+// H264Profile is a class of H.264 profiles, as far as decoding goes: Constrained Baseline streams
+// decode everywhere, Main streams need a Main (or High) decoder, High streams a High decoder.
+type H264Profile string
+
+const (
+	H264ProfileHigh     H264Profile = "h264-high"
+	H264ProfileMain     H264Profile = "h264-main"
+	H264ProfileBaseline H264Profile = "h264-baseline"
+)
+
+var defaultVideoCodecs = []H264Profile{H264ProfileHigh, H264ProfileMain, H264ProfileBaseline}
+
+// codecs returns the accepted profiles, most preferred first.
+func (o *VideoOptions) codecs() []H264Profile {
+	if o == nil || len(o.Codecs) == 0 {
+		return defaultVideoCodecs
+	}
+	return o.Codecs
+}
+
+// limits returns the receive limits we declare.
+func (o *VideoOptions) limits() videoLimits {
+	if o == nil {
+		return limitsFor("")
+	}
+	return limitsFor(o.MaxResolution)
+}
+
+// VideoResolution is a picture size class: "1080p" or "720p".
+type VideoResolution string
+
+const (
+	VideoResolution1080p VideoResolution = "1080p"
+	VideoResolution720p  VideoResolution = "720p"
+)
+
+// videoLimits are the H.264 receive limits for a resolution (RFC 6184 §8.1, H.264 Table A-1).
+type videoLimits struct {
+	Level   byte // level_idc
+	MaxFS   int  // macroblocks per frame
+	MaxMBPS int  // macroblocks per second
+}
+
+// limitsFor returns the limits of a resolution at 30 fps; zero is 1080p.
+func limitsFor(r VideoResolution) videoLimits {
+	if r == VideoResolution720p {
+		return videoLimits{Level: 0x1f, MaxFS: 3600, MaxMBPS: 108000} // level 3.1: 1280x720 30 fps
+	}
+	return videoLimits{Level: 0x28, MaxFS: 8160, MaxMBPS: 244800} // level 4.0: 1920x1080 30 fps
 }
 
 // VideoLayout is what SIP endpoints see of the room.
@@ -77,10 +138,13 @@ const (
 )
 
 func (o *VideoOptions) bitrateKbps() int {
-	if o == nil || o.MaxBitrateKbps <= 0 {
-		return defaultVideoBitrateKbps
+	if o != nil && o.MaxBitrateKbps > 0 {
+		return o.MaxBitrateKbps
 	}
-	return o.MaxBitrateKbps
+	if o != nil && o.MaxResolution == VideoResolution720p {
+		return defaultVideoBitrateKbps720p
+	}
+	return defaultVideoBitrateKbps
 }
 
 // H264Params are the RFC 6184 §8.1 fmtp parameters of an H.264 payload type.
@@ -113,16 +177,59 @@ func (p H264Params) Level() byte {
 }
 
 // IsBaselineCompatible reports whether the stream can be decoded by a Constrained Baseline decoder,
-// which is what every browser and SIP endpoint supports.
+// which is what every browser and SIP endpoint supports. RFC 6184 Table 5: Constrained Baseline is
+// 42 (with constraint_set1; plain Baseline is taken as it, as endpoints mean it), 4D with
+// constraint_set0, or 58 with constraint_set0 and constraint_set1.
 func (p H264Params) IsBaselineCompatible() bool {
 	idc, cons := p.Profile()
 	switch idc {
-	case 0x42: // Baseline (and Constrained Baseline with constraint_set1)
+	case 0x42:
 		return true
-	case 0x4d, 0x58: // Main or Extended with constraint_set1 means Constrained Baseline
-		return cons&0x40 != 0
+	case 0x4d:
+		return cons&0x80 != 0
+	case 0x58:
+		return cons&0xc0 == 0xc0
 	}
 	return false
+}
+
+// ProfileClass returns the class of decoder the stream needs.
+func (p H264Params) ProfileClass() H264Profile {
+	if p.IsBaselineCompatible() {
+		return H264ProfileBaseline
+	}
+	idc, _ := p.Profile()
+	switch idc {
+	case 0x4d, 0x58: // Main; Extended (rare) is closest to it
+		return H264ProfileMain
+	}
+	return H264ProfileHigh // 0x64 High and the High 10/4:2:2/4:4:4 family
+}
+
+// decodes reports whether a decoder for profile class p decodes a stream of class stream:
+// High decoders take Main and Constrained Baseline, Main decoders take Constrained Baseline.
+func (p H264Profile) decodes(stream H264Profile) bool {
+	rank := func(x H264Profile) int {
+		switch x {
+		case H264ProfileHigh:
+			return 2
+		case H264ProfileMain:
+			return 1
+		}
+		return 0
+	}
+	return rank(stream) <= rank(p)
+}
+
+// profileLevelID returns an RFC 6184 profile-level-id for a profile class and level.
+func profileLevelID(p H264Profile, level byte) string {
+	switch p {
+	case H264ProfileHigh:
+		return fmt.Sprintf("6400%02x", level)
+	case H264ProfileMain:
+		return fmt.Sprintf("4d00%02x", level)
+	}
+	return fmt.Sprintf("42e0%02x", level)
 }
 
 func parseH264Fmtp(s string) H264Params {
@@ -342,22 +449,26 @@ func (v *videoMedia) feedbackFor(pt uint8) VideoFeedback {
 	return fb
 }
 
-// selectH264 picks the payload type to use from the peer's formats.
-// Packetization mode 1 is preferred over 0 (Cisco and Poly offer both); mode 2 is not supported.
-// Among those, Baseline-compatible profiles are preferred, then the peer's own order.
-func selectH264(formats []h264Format) (h264Format, bool) {
+// selectH264 picks the payload type to use from the peer's formats, by our preference.
+// Packetization mode 1 goes first (Cisco and Poly offer both; only mode 1 can take forwarded room
+// video); mode 2 is not supported. Then the profile's place in prefs; a profile not in prefs is not
+// accepted. Then the peer's own order.
+func selectH264(formats []h264Format, prefs []H264Profile) (h264Format, bool) {
+	if len(prefs) == 0 {
+		prefs = defaultVideoCodecs
+	}
 	score := func(f h264Format) int {
-		s := 0
-		switch f.params.PacketizationMode {
-		case 1:
-			s += 4
-		case 0:
-			s += 2
-		default:
+		rank := slices.Index(prefs, f.params.ProfileClass())
+		if rank < 0 {
 			return -1
 		}
-		if f.params.IsBaselineCompatible() {
-			s++
+		s := len(prefs) - rank // 1..len(prefs)
+		switch f.params.PacketizationMode {
+		case 1:
+			s += 2 * len(prefs)
+		case 0:
+		default:
+			return -1
 		}
 		return s
 	}
@@ -368,6 +479,27 @@ func selectH264(formats []h264Format) (h264Format, bool) {
 		}
 	}
 	return best, bestScore >= 0
+}
+
+// offeredFormats are the formats of our offer, most preferred first: one packetization mode 1 format
+// per accepted profile, then Constrained Baseline in mode 0 for endpoints without mode 1.
+func offeredFormats(opts *VideoOptions) []h264Format {
+	lim := opts.limits()
+	var out []h264Format
+	for _, p := range opts.codecs() {
+		pt := uint8(videoPTMode1)
+		switch p {
+		case H264ProfileHigh:
+			pt = videoPTHighMode1
+		case H264ProfileMain:
+			pt = videoPTMainMode1
+		}
+		out = append(out, h264Format{pt: pt, params: H264Params{ProfileLevelID: profileLevelID(p, lim.Level), PacketizationMode: 1}})
+	}
+	if slices.Contains(opts.codecs(), H264ProfileBaseline) {
+		out = append(out, h264Format{pt: videoPTMode0, params: H264Params{ProfileLevelID: profileLevelID(H264ProfileBaseline, lim.Level), PacketizationMode: 0}})
+	}
+	return out
 }
 
 func (v *videoMedia) destinations(sess *psdp.SessionDescription, m *psdp.MediaDescription) (rtpDst, rtcpDst netip.AddrPort, err error) {
@@ -446,9 +578,17 @@ func buildVideoOffer(port int, opts *VideoOptions, crypto []srtp.Profile) *psdp.
 	if len(crypto) != 0 {
 		proto = "SAVP"
 	}
-	recvCaps := fmt.Sprintf("profile-level-id=%s;level-asymmetry-allowed=1;max-mbps=%d;max-fs=%d", defaultProfileLevelID, recvMaxMBPS, recvMaxFS)
-	attrs := h264Attributes(videoPTMode1, recvCaps+";packetization-mode=1", ourFeedback)
-	attrs = append(attrs, h264Attributes(videoPTMode0, recvCaps+";packetization-mode=0", ourFeedback)...)
+	lim := opts.limits()
+	var (
+		attrs   []psdp.Attribute
+		formats []string
+	)
+	for _, f := range offeredFormats(opts) {
+		params := fmt.Sprintf("profile-level-id=%s;level-asymmetry-allowed=1;max-mbps=%d;max-fs=%d;packetization-mode=%d",
+			f.params.ProfileLevelID, lim.MaxMBPS, lim.MaxFS, f.params.PacketizationMode)
+		attrs = append(attrs, h264Attributes(f.pt, params, ourFeedback)...)
+		formats = append(formats, strconv.Itoa(int(f.pt)))
+	}
 	attrs = append(attrs, psdp.Attribute{Key: "rtcp-mux"})
 	attrs = append(attrs, cryptoAttributes(crypto)...)
 	attrs = append(attrs,
@@ -460,7 +600,7 @@ func buildVideoOffer(port int, opts *VideoOptions, crypto []srtp.Profile) *psdp.
 			Media:   "video",
 			Port:    psdp.RangedPort{Value: port},
 			Protos:  []string{"RTP", proto},
-			Formats: []string{strconv.Itoa(videoPTMode1), strconv.Itoa(videoPTMode0)},
+			Formats: formats,
 		},
 		Bandwidth:  bandwidthLines(opts.bitrateKbps()),
 		Attributes: attrs,
@@ -474,7 +614,7 @@ func answerVideo(sess *psdp.SessionDescription, m *psdp.MediaDescription, port i
 	if err != nil {
 		return nil, nil, err
 	}
-	f, ok := selectH264(v.formats)
+	f, ok := selectH264(v.formats, opts.codecs())
 	if !ok {
 		return nil, nil, errNoCommonVideoCodec
 	}
@@ -510,8 +650,10 @@ func answerVideo(sess *psdp.SessionDescription, m *psdp.MediaDescription, port i
 	if f.params.LevelAsymmetry {
 		params += ";level-asymmetry-allowed=1"
 	}
-	// Receive limits hold in an answer too (RFC 6184 §8.2.2): a peer that offered 1080p sends 720p.
-	params += fmt.Sprintf(";max-mbps=%d;max-fs=%d", recvMaxMBPS, recvMaxFS)
+	// Receive limits hold in an answer too (RFC 6184 §8.2.2): with max_resolution 720p a peer that
+	// offered 1080p sends 720p.
+	lim := opts.limits()
+	params += fmt.Sprintf(";max-mbps=%d;max-fs=%d", lim.MaxMBPS, lim.MaxFS)
 	attrs := h264Attributes(f.pt, params, fb)
 	if v.rtcpMux {
 		attrs = append(attrs, psdp.Attribute{Key: "rtcp-mux"})
@@ -549,7 +691,7 @@ func answerVideo(sess *psdp.SessionDescription, m *psdp.MediaDescription, port i
 }
 
 // applyVideoAnswer reads the peer's answer to our m=video. It returns nil, nil if the peer rejected video.
-func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, enc sdp.Encryption, localCrypto []srtp.Profile) (*VideoConfig, error) {
+func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, opts *VideoOptions, enc sdp.Encryption, localCrypto []srtp.Profile) (*VideoConfig, error) {
 	if m.MediaName.Media != "video" || m.MediaName.Port.Value == 0 {
 		return nil, nil
 	}
@@ -558,22 +700,32 @@ func applyVideoAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, e
 		return nil, err
 	}
 	// The answer should keep our payload types (RFC 3264 §6.1, a SHOULD); prefer those.
+	offered := offeredFormats(opts)
+	ours := func(pt uint8) bool {
+		return slices.ContainsFunc(offered, func(o h264Format) bool { return o.pt == pt })
+	}
 	var formats []h264Format
 	for _, f := range v.formats {
-		if f.pt == videoPTMode1 || f.pt == videoPTMode0 {
+		if ours(f.pt) {
 			formats = append(formats, f)
 		}
 	}
-	f, ok := selectH264(formats)
+	f, ok := selectH264(formats, opts.codecs())
 	var altPT uint8
 	if !ok {
 		// Some answerers (Zoom's room connector) renumber H.264. Send with their number, and read
-		// both theirs and the one we offered for the same packetization mode.
-		f, ok = selectH264(v.formats)
+		// both theirs and the one we offered for the same profile and packetization mode.
+		f, ok = selectH264(v.formats, opts.codecs())
 		if !ok {
 			return nil, fmt.Errorf("%w (answer formats %v)", errNoCommonVideoCodec, m.MediaName.Formats)
 		}
 		altPT = videoPTMode1
+		for _, o := range offered {
+			if o.params.PacketizationMode == f.params.PacketizationMode && o.params.ProfileClass() == f.params.ProfileClass() {
+				altPT = o.pt
+				break
+			}
+		}
 		if f.params.PacketizationMode == 0 {
 			altPT = videoPTMode0
 		}

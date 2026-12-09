@@ -73,7 +73,15 @@ func TestSoloLayout(t *testing.T) {
 func TestOutputSpecNormalize(t *testing.T) {
 	max := Config{Width: 1280, Height: 720}
 	s := OutputSpec{Width: 641, Height: 361, BitrateKbps: 900, PacketizationMode: 1}.normalize(max)
-	assert.Equal(t, OutputSpec{Width: 640, Height: 360, BitrateKbps: 768, PacketizationMode: 1}, s)
+	assert.Equal(t, OutputSpec{Width: 640, Height: 360, BitrateKbps: 768, PacketizationMode: 1, Profile: ProfileConstrainedBaseline}, s)
+
+	s = OutputSpec{Width: 1280, Height: 720, PacketizationMode: 1, Profile: ProfileHigh}.normalize(max)
+	assert.Equal(t, ProfileHigh, s.Profile)
+	s = OutputSpec{Width: 1280, Height: 720, PacketizationMode: 0, Profile: ProfileHigh}.normalize(max)
+	assert.Equal(t, ProfileConstrainedBaseline, s.Profile, "mode 0 stays Constrained Baseline")
+	s = OutputSpec{Width: 1920, Height: 1080, Profile: "bogus"}.normalize(Config{Width: 1920, Height: 1080})
+	assert.Equal(t, 1920, s.Width, "1080p on a 1080p canvas")
+	assert.Equal(t, ProfileConstrainedBaseline, s.Profile)
 
 	s = OutputSpec{Width: 1920, Height: 1080}.normalize(max)
 	assert.Equal(t, 1280, s.Width, "never larger than the composed picture")

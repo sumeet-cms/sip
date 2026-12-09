@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -188,7 +189,8 @@ type Config struct {
 type VideoConfig struct {
 	// Enabled offers and accepts H.264 video on SIP calls.
 	Enabled bool `yaml:"enabled"`
-	// MaxBitrateKbps is the most video bitrate we ask SIP endpoints to send (b=AS / b=TIAS). Default 2048.
+	// MaxBitrateKbps is the most video bitrate we ask SIP endpoints to send (b=AS / b=TIAS), and send
+	// them at most. Default 4096, or 2048 with max_resolution 720p.
 	MaxBitrateKbps int `yaml:"max_bitrate_kbps"`
 	// Layout is what SIP endpoints see of the room:
 	//   "auto" (default): "speaker" in a 1:1 call (2 people in the room, whether SIP/H.323 endpoints
@@ -202,6 +204,69 @@ type VideoConfig struct {
 	Layout string `yaml:"layout"`
 	// Composite configures the grid picture.
 	Composite VideoCompositeConfig `yaml:"composite"`
+
+	// Codecs is the video formats we accept, most preferred first: "h264-high", "h264-main" and
+	// "h264-baseline" (Constrained Baseline). Default all three in that order. It orders our offer and
+	// picks among the formats a peer offers; packetization mode 1 still goes first, since only it can
+	// take forwarded room video.
+	Codecs []string `yaml:"codecs"`
+	// MaxResolution is the largest picture we accept from endpoints and send them: "1080p" (default)
+	// or "720p". The grid is also bounded by composite.width/height.
+	MaxResolution string `yaml:"max_resolution"`
+	// Adaptation adapts each endpoint's video to its network: bitrate first, then resolution, from
+	// packet loss, TMMBR/REMB and H.245 flow control. Default true.
+	Adaptation *bool `yaml:"adaptation"`
+}
+
+// Video codec names for VideoConfig.Codecs.
+const (
+	VideoCodecH264High     = "h264-high"
+	VideoCodecH264Main     = "h264-main"
+	VideoCodecH264Baseline = "h264-baseline"
+)
+
+// Video resolutions for VideoConfig.MaxResolution.
+const (
+	VideoResolution1080p = "1080p"
+	VideoResolution720p  = "720p"
+)
+
+// AdaptationEnabled reports whether per-endpoint adaptation is on (the default).
+func (v *VideoConfig) AdaptationEnabled() bool {
+	return v.Adaptation == nil || *v.Adaptation
+}
+
+func (v *VideoConfig) applyDefaults() error {
+	seen := make(map[string]bool)
+	for i, c := range v.Codecs {
+		c = strings.ToLower(strings.TrimSpace(c))
+		switch c {
+		case VideoCodecH264High, VideoCodecH264Main, VideoCodecH264Baseline:
+		case "h265", "hevc":
+			return fmt.Errorf("video.codecs: %q is not yet supported", c)
+		default:
+			return fmt.Errorf("video.codecs: unknown codec %q (want h264-high, h264-main or h264-baseline)", c)
+		}
+		if seen[c] {
+			return fmt.Errorf("video.codecs: %q listed twice", c)
+		}
+		seen[c] = true
+		v.Codecs[i] = c
+	}
+	if len(v.Codecs) == 0 {
+		v.Codecs = []string{VideoCodecH264High, VideoCodecH264Main, VideoCodecH264Baseline}
+	}
+	switch v.MaxResolution = strings.ToLower(strings.TrimSpace(v.MaxResolution)); v.MaxResolution {
+	case "":
+		v.MaxResolution = VideoResolution1080p
+	case VideoResolution1080p, VideoResolution720p:
+	default:
+		return fmt.Errorf("video.max_resolution: %q is not 1080p or 720p", v.MaxResolution)
+	}
+	if v.Composite.Max1080pOutputs == 0 {
+		v.Composite.Max1080pOutputs = 2
+	}
+	return nil
 }
 
 // VideoCompositeConfig configures composed (grid) video.
@@ -214,6 +279,9 @@ type VideoCompositeConfig struct {
 	// MaxTiles is the most tiles in the grid (default 9, at least 2). With more participants,
 	// the last tile shows "+N" and the most recent speakers get the others.
 	MaxTiles int `yaml:"max_tiles"`
+	// Max1080pOutputs is the most 1080p grid encodes a node runs at once (default 2; negative for
+	// none). Endpoints beyond it get the grid at 720p. It only matters with a 1920x1080 canvas.
+	Max1080pOutputs int `yaml:"max_1080p_outputs"`
 }
 
 // EchoTestConfig configures the echo test number.
@@ -336,9 +404,18 @@ type GatekeeperConfig struct {
 // RegistrarAuthConfig selects how registering devices are authenticated.
 type RegistrarAuthConfig struct {
 	// Mode is "accept_all" (default: challenge, then accept any credentials) or "http".
-	Mode    string        `yaml:"mode"`
-	URL     string        `yaml:"url"`     // for "http"
+	Mode string `yaml:"mode"`
+	// URL is the account lookup endpoint, for "http". Default: the API server on this host,
+	// DefaultRegistrarAuthURL.
+	URL string `yaml:"url"`
+	// Token is the bearer token for URL. The DAAKIA_REGISTRAR_TOKEN environment variable,
+	// when set, takes precedence, so the token can stay out of config files.
+	Token   string        `yaml:"token"`
 	Timeout time.Duration `yaml:"timeout"` // for "http", default 3s
+	// StaleTTL is how long an account's last successful lookup is used while the lookup
+	// service cannot be reached (an error, timeout or unexpected answer), for "http".
+	// Default 10m; negative: never. While the service answers it is always asked.
+	StaleTTL time.Duration `yaml:"stale_ttl"`
 	// Algorithms are the digest algorithms challenged with, one challenge each, in order:
 	// "MD5" and/or "SHA-256". Default MD5 only: some endpoints (Polycom) take the last
 	// challenge offered and give up when they don't support it.
@@ -355,6 +432,10 @@ type FailedAuthConfig struct {
 const (
 	RegistrarAuthAcceptAll = "accept_all"
 	RegistrarAuthHTTP      = "http"
+
+	DefaultRegistrarAuthURL = "http://127.0.0.1:8000/internal/registrar/v1/lookup"
+	// RegistrarTokenEnv holds the account lookup service's bearer token.
+	RegistrarTokenEnv = "DAAKIA_REGISTRAR_TOKEN"
 )
 
 func (r *RegistrarConfig) applyDefaults() error {
@@ -403,8 +484,20 @@ func (r *RegistrarConfig) applyDefaults() error {
 		r.Auth.Mode = RegistrarAuthAcceptAll
 	case RegistrarAuthAcceptAll:
 	case RegistrarAuthHTTP:
+		if t := os.Getenv(RegistrarTokenEnv); t != "" {
+			r.Auth.Token = t
+		}
 		if r.Auth.URL == "" {
-			return fmt.Errorf("registrar.auth.url is required for auth mode %q", RegistrarAuthHTTP)
+			r.Auth.URL = DefaultRegistrarAuthURL
+		}
+		if u, err := url.Parse(r.Auth.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("registrar.auth.url %q is not an http(s) URL", r.Auth.URL)
+		}
+		if r.Auth.Token == "" {
+			return fmt.Errorf("registrar.auth.token (or %s) is required for auth mode %q", RegistrarTokenEnv, RegistrarAuthHTTP)
+		}
+		if r.Auth.StaleTTL == 0 {
+			r.Auth.StaleTTL = 10 * time.Minute
 		}
 	default:
 		return fmt.Errorf("unknown registrar.auth.mode %q", r.Auth.Mode)
@@ -520,6 +613,9 @@ func (c *Config) Init() error {
 	}
 
 	c.EchoTest.applyDefaults()
+	if err := c.Video.applyDefaults(); err != nil {
+		return err
+	}
 	if err := c.Registrar.applyDefaults(); err != nil {
 		return err
 	}

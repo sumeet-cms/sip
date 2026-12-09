@@ -327,12 +327,12 @@ func TestVideoQualityFor(t *testing.T) {
 	conf := func(plid string, maxFS int, bps uint64) *VideoConfig {
 		return &VideoConfig{Params: H264Params{ProfileLevelID: plid, MaxFS: maxFS}, PeerBitrate: bps}
 	}
-	assert.Equal(t, livekit.VideoQuality_HIGH, videoQualityFor(conf("42e01f", 0, 0)), "level 3.1 = 720p")
-	assert.Equal(t, livekit.VideoQuality_HIGH, videoQualityFor(conf("428016", 8160, 6_000_000)), "Cisco: level 2.2 raised by max-fs")
-	assert.Equal(t, livekit.VideoQuality_MEDIUM, videoQualityFor(conf("428016", 0, 0)), "level 2.2 = 720x576")
-	assert.Equal(t, livekit.VideoQuality_MEDIUM, videoQualityFor(conf("42e01f", 0, 512_000)), "bandwidth-limited")
-	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e00d", 0, 0)), "level 1.3 = CIF")
-	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e01f", 0, 128_000)))
+	assert.Equal(t, livekit.VideoQuality_HIGH, videoQualityFor(conf("42e01f", 0, 0), nil), "level 3.1 = 720p")
+	assert.Equal(t, livekit.VideoQuality_HIGH, videoQualityFor(conf("428016", 8160, 6_000_000), nil), "Cisco: level 2.2 raised by max-fs")
+	assert.Equal(t, livekit.VideoQuality_MEDIUM, videoQualityFor(conf("428016", 0, 0), nil), "level 2.2 = 720x576")
+	assert.Equal(t, livekit.VideoQuality_MEDIUM, videoQualityFor(conf("42e01f", 0, 512_000), nil), "bandwidth-limited")
+	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e00d", 0, 0), nil), "level 1.3 = CIF")
+	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e01f", 0, 128_000), nil))
 }
 
 // fakeComposite stands in for the room's composed pictures.

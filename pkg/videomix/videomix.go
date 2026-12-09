@@ -138,10 +138,20 @@ type OutputSpec struct {
 	BitrateKbps   int
 	// PacketizationMode is the H.264 RTP packetization mode (RFC 6184): 1 (FU-A/STAP-A) or 0 (single NAL units).
 	PacketizationMode int
+	// Profile is the H.264 profile to encode: ProfileHigh, ProfileMain or ProfileConstrainedBaseline
+	// (the default, and always so in packetization mode 0).
+	Profile string
 }
 
+// H.264 profiles of OutputSpec.Profile, as GStreamer names them.
+const (
+	ProfileConstrainedBaseline = "constrained-baseline"
+	ProfileMain                = "main"
+	ProfileHigh                = "high"
+)
+
 func (s OutputSpec) String() string {
-	return fmt.Sprintf("%dx%d@%dkbps/pm%d", s.Width, s.Height, s.BitrateKbps, s.PacketizationMode)
+	return fmt.Sprintf("%dx%d@%dkbps/pm%d/%s", s.Width, s.Height, s.BitrateKbps, s.PacketizationMode, s.Profile)
 }
 
 // normalize rounds the spec so that endpoints with nearly equal capabilities share an encoder.
@@ -157,6 +167,15 @@ func (s OutputSpec) normalize(max Config) OutputSpec {
 	s.BitrateKbps = bitrateTier(s.BitrateKbps)
 	if s.PacketizationMode != 0 {
 		s.PacketizationMode = 1
+	}
+	switch s.Profile {
+	case ProfileHigh, ProfileMain:
+		if s.PacketizationMode == 0 {
+			// Mode 0 endpoints are the oldest; and slices sized to a packet gain little from CABAC.
+			s.Profile = ProfileConstrainedBaseline
+		}
+	default:
+		s.Profile = ProfileConstrainedBaseline
 	}
 	return s
 }

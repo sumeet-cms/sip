@@ -114,9 +114,17 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 		layout = VideoLayoutSpeaker
 	}
 	c := conf.Video.Composite
+	var codecs []H264Profile
+	for _, name := range conf.Video.Codecs {
+		codecs = append(codecs, H264Profile(name))
+	}
 	return &VideoOptions{
-		MaxBitrateKbps: conf.Video.MaxBitrateKbps,
-		Layout:         layout,
+		MaxBitrateKbps:  conf.Video.MaxBitrateKbps,
+		Layout:          layout,
+		Codecs:          codecs,
+		MaxResolution:   VideoResolution(conf.Video.MaxResolution),
+		Adaptation:      conf.Video.AdaptationEnabled(),
+		Max1080pOutputs: c.Max1080pOutputs,
 		Mixer: videomix.Config{
 			Width:    c.Width,
 			Height:   c.Height,
@@ -130,7 +138,7 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 // videoPublisher is a room that can publish SIP video and send room video to SIP. *Room implements it.
 type videoPublisher interface {
 	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
-	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter, gridWhenGroup bool) *videoForwarder
+	SetVideoOutput(out videoRTPWriter, s videoOutSettings) *roomVideoOut
 	videoHubTarget() (videoHubTarget, bool)
 	// localIdentity is the call's participant identity.
 	localIdentity() string
@@ -249,27 +257,42 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 			return nil
 		}
 	}
-	quality := videoQualityFor(conf)
+	tier, _ := videoTierFor(conf, opts)
+	if t, ok := v.Tier(); ok {
+		tier = t // the rate controller's
+	}
 	var composite compositeStarter
+	tiers := &tierFanout{}
 	if videomix.Available() {
 		// Screen shares, VP8/VP9 cameras and rooms with no camera on are sent transcoded.
 		composite = func(view videomix.View, onPacket func(*rtp.Packet)) (func(), func() bool, func(), error) {
 			// Every SIP/H.323 endpoint gets the same grid, itself included: endpoints with the
-			// same output spec then share one compositor and one encoder.
-			out, ready, release, err := subscribeComposite(log, v, pub, opts, view, onPacket)
+			// same output spec then share one compositor and one encoder. The picture follows the
+			// call's tier as one continuous stream.
+			tc, err := startTieredComposite(log, v, pub, opts, view, rtpWriterFunc(func(h *rtp.Header, payload []byte) error {
+				onPacket(&rtp.Packet{Header: *h, Payload: payload})
+				return nil
+			}), tiers)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			return out.RequestKeyframe, ready, release, nil
+			return tc.fw.RequestKeyframe, tc.ready, tc.close, nil
 		}
 	}
 	// With layout auto, the grid is sent while 3 or more people are in the room, and the other
 	// side's camera forwarded in a 1:1 call.
 	gridWhenGroup := opts != nil && opts.Layout == VideoLayoutAuto && composite != nil
-	fw := pub.SetVideoOutput(v, quality, composite, gridWhenGroup)
-	v.OnKeyframeRequest(fw.RequestKeyframe)
-	log.Infow("forwarding room video to SIP", "quality", quality.String(), "composite", composite != nil, "gridWhenGroup", gridWhenGroup)
-	return nil
+	vo := pub.SetVideoOutput(v, videoOutSettings{
+		Tier:          tier,
+		Composite:     composite,
+		GridWhenGroup: gridWhenGroup,
+		Decodes:       conf.Params.ProfileClass(),
+	})
+	v.OnKeyframeRequest(vo.fw.RequestKeyframe)
+	tiers.add(vo.setTier)
+	v.OnTierChange(tiers.set)
+	log.Infow("forwarding room video to SIP", "tier", videoTiers[tier].Name, "composite", composite != nil, "gridWhenGroup", gridWhenGroup)
+	return func() { v.OnTierChange(nil) }
 }
 
 // connectComposite sends the room's composed video to the call, through the room's shared hub.
@@ -278,23 +301,219 @@ func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *
 		return nil, videomix.ErrUnavailable
 	}
 	view := videomix.View{} // the shared grid, see connectVideo
-	out, _, release, err := subscribeComposite(log, v, pub, opts, view, func(p *rtp.Packet) {
-		_ = v.WriteRTP(&p.Header, p.Payload)
-	})
+	tiers := &tierFanout{}
+	tc, err := startTieredComposite(log, v, pub, opts, view, v, tiers)
 	if err != nil {
 		return nil, err
 	}
-	v.OnKeyframeRequest(out.RequestKeyframe)
+	v.OnKeyframeRequest(tc.fw.RequestKeyframe)
+	v.OnTierChange(tiers.set)
 	return func() {
+		v.OnTierChange(nil)
 		v.OnKeyframeRequest(nil)
-		release()
+		tc.close()
 	}, nil
+}
+
+// subscribeTier subscribes a tiered composite at one size; tests replace it.
+var subscribeTier = subscribeCompositeAt
+
+// rtpWriterFunc adapts a function to videoRTPWriter.
+type rtpWriterFunc func(h *rtp.Header, payload []byte) error
+
+func (f rtpWriterFunc) WriteRTP(h *rtp.Header, payload []byte) error { return f(h, payload) }
+
+// tierFanout passes a call's tier changes to everything that sends it video: forwarded cameras
+// and each composed picture.
+type tierFanout struct {
+	mu   sync.Mutex
+	n    int
+	subs map[int]func(int)
+}
+
+// add registers fn; the returned func removes it.
+func (t *tierFanout) add(fn func(int)) func() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.subs == nil {
+		t.subs = make(map[int]func(int))
+	}
+	t.n++
+	id := t.n
+	t.subs[id] = fn
+	return func() {
+		t.mu.Lock()
+		delete(t.subs, id)
+		t.mu.Unlock()
+	}
+}
+
+func (t *tierFanout) set(tier int) {
+	t.mu.Lock()
+	fns := make([]func(int), 0, len(t.subs))
+	for _, fn := range t.subs {
+		fns = append(fns, fn)
+	}
+	t.mu.Unlock()
+	for _, fn := range fns {
+		fn(tier)
+	}
+}
+
+// startTieredComposite subscribes the call to a composed view at its current tier, writing to out,
+// and follows the call's tier changes from tiers until closed.
+func startTieredComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, view videomix.View, out videoRTPWriter, tiers *tierFanout) (*tieredComposite, error) {
+	tc := &tieredComposite{log: log, v: v, pub: pub, opts: opts, view: view}
+	tc.fw = newVideoForwarder(out, tc.requestKeyframe, tc.onSwitched)
+	tc.fw.log = log
+	if err := tc.start(-1); err != nil {
+		return nil, err
+	}
+	tc.unsub = tiers.add(func(tier int) { go tc.switchTier(tier) })
+	return tc, nil
+}
+
+// tieredComposite sends the shared grid to a call at the rate controller's tier. A tier change
+// starts the grid at the new size and switches to it at its first keyframe, through a forwarder
+// that keeps the endpoint's RTP stream continuous; the old size is released then.
+type tieredComposite struct {
+	log  logger.Logger
+	v    VideoPort
+	pub  videoPublisher
+	opts *VideoOptions
+	view videomix.View
+	fw   *videoForwarder
+
+	unsub func() // stops following the call's tier
+
+	mu     sync.Mutex
+	closed bool
+	n      int // numbers the sources
+	subs   map[string]*tierSub
+	readyF func() bool // the view's: any size shows the same picture
+}
+
+// ready reports whether the composed picture shows the room's video yet.
+func (tc *tieredComposite) ready() bool {
+	tc.mu.Lock()
+	f := tc.readyF
+	tc.mu.Unlock()
+	return f == nil || f()
+}
+
+type tierSub struct {
+	tier    int
+	out     videomix.Output
+	release func()
+}
+
+func (tc *tieredComposite) sourceID(n int) string { return "\x00tier:" + strconv.Itoa(n) }
+
+// start subscribes to the grid at a tier (-1: the call's current one) and points the forwarder at it.
+func (tc *tieredComposite) start(tier int) error {
+	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		return errRoomClosed
+	}
+	tc.n++
+	src := tc.sourceID(tc.n)
+	tc.mu.Unlock()
+	out, ready, release, err := subscribeTier(tc.log, tc.v, tc.pub, tc.opts, tc.view, tier, func(p *rtp.Packet) {
+		_ = tc.fw.WriteRTP(src, p)
+	})
+	if err != nil {
+		return err
+	}
+	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		release()
+		return errRoomClosed
+	}
+	if tc.subs == nil {
+		tc.subs = make(map[string]*tierSub)
+	}
+	if tc.readyF == nil {
+		tc.readyF = ready
+	}
+	tc.subs[src] = &tierSub{tier: tier, out: out, release: release}
+	tc.mu.Unlock()
+	tc.fw.SetSource(src)
+	return nil
+}
+
+func (tc *tieredComposite) switchTier(tier int) {
+	if err := tc.start(tier); err != nil {
+		tc.log.Infow("cannot send the grid at the new tier, keeping the current one", "tier", videoTiers[tier].Name, "error", err)
+	}
+}
+
+func (tc *tieredComposite) requestKeyframe(src string) {
+	tc.mu.Lock()
+	s := tc.subs[src]
+	tc.mu.Unlock()
+	if s != nil {
+		s.out.RequestKeyframe()
+	}
+}
+
+// onSwitched releases every other size once the forwarder shows cur.
+func (tc *tieredComposite) onSwitched(_, cur string) {
+	tc.mu.Lock()
+	var old []*tierSub
+	for id, s := range tc.subs {
+		if id != cur {
+			old = append(old, s)
+			delete(tc.subs, id)
+		}
+	}
+	tc.mu.Unlock()
+	for _, s := range old {
+		s.release()
+	}
+}
+
+func (tc *tieredComposite) close() {
+	if tc.unsub != nil {
+		tc.unsub()
+	}
+	tc.mu.Lock()
+	tc.closed = true
+	subs := tc.subs
+	tc.subs = nil
+	tc.mu.Unlock()
+	tc.fw.close()
+	for _, s := range subs {
+		s.release()
+	}
 }
 
 // subscribeComposite subscribes the call to a composed picture of its room's shared hub,
 // sized for the endpoint. ready reports whether the picture shows the room's video yet; release
 // unsubscribes it.
 func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, func() bool, func(), error) {
+	return subscribeCompositeAt(log, v, pub, opts, view, -1, onPacket)
+}
+
+// compositeSpecAt is the grid output for a call at a tier (-1: the rate controller's current
+// tier, or without adaptation, the one its negotiation and bitrate allow).
+func compositeSpecAt(v VideoPort, opts *VideoOptions, tier int) videomix.OutputSpec {
+	conf := v.Config()
+	if tier < 0 {
+		t, ok := v.Tier()
+		if !ok {
+			spec, _, _ := compositeSpec(conf, opts)
+			return spec
+		}
+		tier = t
+	}
+	// The encoder starts at our cap: the controller's target lowers it, and can raise it back.
+	return specForTier(conf, tier, startKbps(conf, opts.bitrateKbps()))
+}
+
+// subscribeCompositeAt is subscribeComposite at a tier (-1: see compositeSpecAt).
+func subscribeCompositeAt(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, view videomix.View, tier int, onPacket func(*rtp.Packet)) (videomix.Output, func() bool, func(), error) {
 	if !videomix.Available() {
 		return nil, nil, nil, videomix.ErrUnavailable
 	}
@@ -302,19 +521,32 @@ func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts
 	if !ok {
 		return nil, nil, nil, errRoomClosed
 	}
-	var mconf videomix.Config
-	maxKbps := defaultVideoBitrateKbps
+	var (
+		mconf    videomix.Config
+		max1080p int
+	)
 	if opts != nil {
 		mconf = opts.Mixer
-		maxKbps = opts.bitrateKbps()
+		max1080p = opts.Max1080pOutputs
 	}
 	hub, releaseHub, err := defaultVideoHubs.acquire(log, target, mconf)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	spec := compositeSpec(v.Config(), maxKbps)
+	spec := compositeSpecAt(v, opts, tier)
+	held1080p := false
+	if spec.Width >= videoTiers[tier1080p].Width && hub.canvasFits(spec) {
+		if held1080p = acquire1080p(max1080p); !held1080p {
+			// The node runs as many 1080p encodes as it may: this endpoint gets the grid at 720p.
+			log.Infow("1080p grid limit reached, sending 720p", "max1080pOutputs", max1080p)
+			spec = specForTier(v.Config(), tier720p, spec.BitrateKbps)
+		}
+	}
 	out, err := hub.addOutput(spec, view, onPacket)
 	if err != nil {
+		if held1080p {
+			release1080p()
+		}
 		releaseHub()
 		return nil, nil, nil, err
 	}
@@ -324,19 +556,26 @@ func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts
 	// composed subscription; a closed output ignores it.
 	v.OnBitrateLimit(out.SetBitrateLimit)
 	ready := func() bool { return hub.ready(view) }
+	var once sync.Once
 	return out, ready, func() {
-		out.Close()
-		releaseHub()
+		once.Do(func() {
+			out.Close()
+			if held1080p {
+				release1080p()
+			}
+			releaseHub()
+		})
 	}, nil
 }
 
 // SetVideoOutput starts sending room video to the SIP endpoint through out, following the
-// active speaker; composite, if set, provides the composed picture for screen shares and for
-// rooms with no H.264 camera on, and with gridWhenGroup, while 3 or more people are in the room. It
-// returns the forwarder, whose RequestKeyframe should be called when the SIP endpoint asks for a
-// keyframe.
-func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter, gridWhenGroup bool) *videoForwarder {
-	vo := newRoomVideoOut(r.log, out, quality, composite)
+// active speaker, as s says. It returns the selector: its forwarder's RequestKeyframe should be
+// called when the SIP endpoint asks for a keyframe, and its setTier when the call's tier changes.
+func (r *Room) SetVideoOutput(out videoRTPWriter, s videoOutSettings) *roomVideoOut {
+	vo := newRoomVideoOut(r.log, out, videoTiers[s.Tier].Quality, s.Composite)
+	vo.tier = s.Tier
+	vo.fw.decodes = s.Decodes
+	gridWhenGroup := s.GridWhenGroup
 	vo.gridWhenGroup = gridWhenGroup
 	if old := r.videoOut.Swap(vo); old != nil {
 		old.close()
@@ -360,7 +599,20 @@ func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, 
 			}
 		}
 	}
-	return vo.fw
+	return vo
+}
+
+// videoOutSettings configures the room video sent to a SIP endpoint.
+type videoOutSettings struct {
+	// Tier is the resolution tier of forwarded video (index in videoTiers).
+	Tier int
+	// Composite, if set, provides composed pictures: screen shares, cameras that cannot be
+	// forwarded, rooms with no camera on, and with GridWhenGroup, rooms of 3 or more people.
+	Composite     compositeStarter
+	GridWhenGroup bool
+	// Decodes is the H.264 profile class the endpoint negotiated: room video needing more is
+	// sent transcoded. Empty accepts any.
+	Decodes H264Profile
 }
 
 // forwardVideo reads a subscribed room video track and offers its packets to the forwarder.

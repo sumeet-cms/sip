@@ -64,9 +64,18 @@ type VideoPort interface {
 	RequestKeyframe()
 	// OnKeyframeRequest sets the callback for keyframe requests from the SIP endpoint.
 	OnKeyframeRequest(fn func())
-	// OnBitrateLimit sets the callback for the bitrate the SIP endpoint asks us to stay under
-	// (TMMBR or REMB), in kbps. It is called at once with the current limit, if any.
+	// OnBitrateLimit sets the callback for the bitrate to send the SIP endpoint at most, in kbps:
+	// with adaptation, the rate controller's target; without, the limit the endpoint asks for
+	// (TMMBR or REMB). It is called at once with the current value, if any.
 	OnBitrateLimit(fn func(kbps int))
+	// LimitBitrate applies a limit learnt outside RTCP (H.245 maxBitRate or flow control), in kbps;
+	// 0 clears it.
+	LimitBitrate(source string, kbps int)
+	// Tier returns the resolution tier (index in videoTiers) to send the endpoint, and whether
+	// adaptation is on.
+	Tier() (int, bool)
+	// OnTierChange sets the callback for a change of the tier to send.
+	OnTierChange(fn func(tier int))
 	// KeyframeRequested reports a keyframe request the SIP endpoint sent through signaling
 	// (SIP INFO picture_fast_update, RFC 5168) rather than RTCP.
 	KeyframeRequested()
@@ -118,12 +127,15 @@ type videoPort struct {
 	wbuf []byte
 	ebuf []byte
 
-	sink        atomic.Pointer[videoWriterBox]
-	peerSSRC    atomic.Uint32
-	onKeyframe  atomic.Pointer[func()]
-	onBitrate   atomic.Pointer[func(int)]
-	limitKbps   atomic.Int64 // the endpoint's latest bitrate limit; 0 for none
-	feedback    videoFeedback
+	sink       atomic.Pointer[videoWriterBox]
+	peerSSRC   atomic.Uint32
+	onKeyframe atomic.Pointer[func()]
+	onBitrate  atomic.Pointer[func(int)]
+	limitKbps  atomic.Int64 // the endpoint's latest bitrate limit; 0 for none
+	feedback   videoFeedback
+	// rate adapts what we send to the endpoint's network; nil without adaptation.
+	rate        *rateController
+	onTier      atomic.Pointer[func(int)]
 	sigKeyframe atomic.Pointer[func()]
 	// lastSigKeyframe is when SIP INFO last asked for a keyframe (UnixNano).
 	lastSigKeyframe atomic.Int64
@@ -185,7 +197,7 @@ func (v *videoPort) answerMedia(sess *psdp.SessionDescription, m *psdp.MediaDesc
 
 // applyAnswer reads the peer's answer to our m=video offer.
 func (v *videoPort) applyAnswer(sess *psdp.SessionDescription, m *psdp.MediaDescription, enc sdp.Encryption) *VideoConfig {
-	conf, err := applyVideoAnswer(sess, m, enc, v.localCrypto)
+	conf, err := applyVideoAnswer(sess, m, v.opts, enc, v.localCrypto)
 	if err != nil {
 		v.log.Infow("ignoring video answer", "reason", err)
 		return nil
@@ -273,10 +285,20 @@ func (v *videoPort) start(conf *VideoConfig) error {
 			},
 			OnReceptionReport: func(r rtcp.ReceptionReport) {
 				v.feedback.report(v.log, r, int(v.limitKbps.Load()))
+				if rc := v.rateController(); rc != nil {
+					rc.OnLoss(float64(r.FractionLost) / 256)
+				}
 			},
 		},
 	})
 	v.conf = conf
+	if v.opts != nil && v.opts.Adaptation && conf.PeerReceives() {
+		v.rate = newRateController(v.log, v.opts.bitrateKbps(), topTier(conf, v.opts.MaxResolution), nil)
+		if conf.PeerBitrate > 0 {
+			v.rate.SetLimit("sdp", int(conf.PeerBitrate/1000))
+		}
+		v.rate.OnUpdate(v.onRate)
+	}
 	v.rtcp.Start()
 
 	if needsRepair(conf) {
@@ -496,6 +518,13 @@ func (v *videoPort) SetSignalingKeyframeRequest(fn func()) {
 // rtcp-mux changes would need a new stream, which is not supported: those are kept as they are.
 // A nil conf means the peer removed or rejected video: we stop sending.
 func (v *videoPort) update(conf *VideoConfig) {
+	if after := v.updateConfig(conf); after != nil {
+		after()
+	}
+}
+
+// updateConfig does update's work under v.mu, and returns what must run once it is released.
+func (v *videoPort) updateConfig(conf *VideoConfig) (after func()) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	cur := v.conf
@@ -514,6 +543,10 @@ func (v *videoPort) update(conf *VideoConfig) {
 			"payloadType", conf.PayloadType, "rtcpMux", conf.RTCPMux, "srtp", conf.Crypto != nil)
 	}
 	next.PeerDirection = conf.PeerDirection
+	if conf.PeerBitrate != cur.PeerBitrate && v.rate != nil {
+		rc, kbps := v.rate, int(conf.PeerBitrate/1000)
+		after = func() { rc.SetLimit("sdp", kbps) } // it calls back into the call's video
+	}
 	next.PeerBitrate = conf.PeerBitrate
 	next.Feedback = conf.Feedback
 	if conf.Remote.IsValid() && conf.Remote != cur.Remote {
@@ -528,6 +561,7 @@ func (v *videoPort) update(conf *VideoConfig) {
 		v.log.Infow("video direction changed", "peerDirection", next.PeerDirection.String())
 	}
 	v.conf = &next
+	return after
 }
 
 func (v *videoPort) OnKeyframeRequest(fn func()) {
@@ -544,8 +578,56 @@ func (v *videoPort) OnBitrateLimit(fn func(kbps int)) {
 		return
 	}
 	v.onBitrate.Store(&fn)
+	if rc := v.rateController(); rc != nil {
+		fn(rc.Current().Kbps)
+		return
+	}
 	if kbps := v.limitKbps.Load(); kbps > 0 {
 		fn(int(kbps))
+	}
+}
+
+// rateController returns the call's rate controller, or nil.
+func (v *videoPort) rateController() *rateController {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.rate
+}
+
+// onRate applies the rate controller's decision.
+func (v *videoPort) onRate(u rateUpdate) {
+	if fn := v.onBitrate.Load(); fn != nil {
+		(*fn)(u.Kbps)
+	}
+	if u.TierChanged {
+		if fn := v.onTier.Load(); fn != nil {
+			(*fn)(u.Tier)
+		}
+	}
+}
+
+func (v *videoPort) Tier() (int, bool) {
+	if rc := v.rateController(); rc != nil {
+		return rc.Current().Tier, true
+	}
+	return 0, false
+}
+
+func (v *videoPort) OnTierChange(fn func(tier int)) {
+	if fn == nil {
+		v.onTier.Store(nil)
+		return
+	}
+	v.onTier.Store(&fn)
+}
+
+func (v *videoPort) LimitBitrate(source string, kbps int) {
+	if rc := v.rateController(); rc != nil {
+		rc.SetLimit(source, kbps)
+		return
+	}
+	if kbps > 0 {
+		v.setBitrateLimit(source, uint64(kbps)*1000)
 	}
 }
 
@@ -556,6 +638,10 @@ func (v *videoPort) setBitrateLimit(source string, bps uint64) {
 		return
 	} else {
 		v.log.Infow("SIP endpoint limits video bitrate", "source", source, "kbps", kbps, "was", old)
+	}
+	if rc := v.rateController(); rc != nil {
+		rc.SetLimit(source, int(kbps))
+		return
 	}
 	if fn := v.onBitrate.Load(); fn != nil {
 		(*fn)(int(kbps))

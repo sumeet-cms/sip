@@ -203,23 +203,31 @@ func TestHubToken(t *testing.T) {
 }
 
 func TestCompositeSpec(t *testing.T) {
+	const (
+		cb   = videomix.ProfileConstrainedBaseline
+		high = videomix.ProfileHigh
+	)
 	cases := []struct {
-		name string
-		conf VideoConfig
-		w, h int
-		kbps int
-		pm   int
+		name    string
+		conf    VideoConfig
+		opts    VideoOptions
+		w, h    int
+		kbps    int
+		pm      int
+		profile string
 	}{
-		{"Cisco 1080p-capable", VideoConfig{Params: H264Params{ProfileLevelID: "428016", MaxFS: 8160, PacketizationMode: 1}, PeerBitrate: 6_000_000}, 1280, 720, 2048, 1},
-		{"level 3.1, 768k link", VideoConfig{Params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 1}, PeerBitrate: 768_000}, 1280, 720, 768, 1},
-		{"level 2.2", VideoConfig{Params: H264Params{ProfileLevelID: "428016"}}, 768, 432, 2048, 0},
-		{"level 2.1", VideoConfig{Params: H264Params{ProfileLevelID: "428015"}}, 320, 180, 2048, 0},
-		{"CIF", VideoConfig{Params: H264Params{ProfileLevelID: "42800d"}}, 320, 180, 2048, 0},
+		{"Cisco 1080p-capable, 2048 kbps cap", VideoConfig{Params: H264Params{ProfileLevelID: "428016", MaxFS: 8160, PacketizationMode: 1}, PeerBitrate: 6_000_000}, VideoOptions{MaxBitrateKbps: 2048}, 1280, 720, 2048, 1, cb},
+		{"1080p High endpoint", VideoConfig{Params: H264Params{ProfileLevelID: "640028", PacketizationMode: 1}}, VideoOptions{}, 1920, 1080, 4096, 1, high},
+		{"1080p endpoint, max_resolution 720p", VideoConfig{Params: H264Params{ProfileLevelID: "640028", PacketizationMode: 1}}, VideoOptions{MaxResolution: VideoResolution720p}, 1280, 720, 2048, 1, high},
+		{"level 3.1, 768k link", VideoConfig{Params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 1}, PeerBitrate: 768_000}, VideoOptions{MaxBitrateKbps: 2048}, 768, 432, 768, 1, cb},
+		{"level 2.2", VideoConfig{Params: H264Params{ProfileLevelID: "428016"}}, VideoOptions{MaxBitrateKbps: 2048}, 768, 432, 2048, 0, cb},
+		{"level 2.1", VideoConfig{Params: H264Params{ProfileLevelID: "428015"}}, VideoOptions{MaxBitrateKbps: 2048}, 320, 180, 2048, 0, cb},
+		{"CIF", VideoConfig{Params: H264Params{ProfileLevelID: "42800d"}}, VideoOptions{MaxBitrateKbps: 2048}, 320, 180, 2048, 0, cb},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := compositeSpec(&c.conf, 2048)
-			assert.Equal(t, videomix.OutputSpec{Width: c.w, Height: c.h, BitrateKbps: c.kbps, PacketizationMode: c.pm}, s)
+			s, _, _ := compositeSpec(&c.conf, &c.opts)
+			assert.Equal(t, videomix.OutputSpec{Width: c.w, Height: c.h, BitrateKbps: c.kbps, PacketizationMode: c.pm, Profile: c.profile}, s)
 		})
 	}
 	assert.Equal(t, livekit.VideoQuality_HIGH, gridQuality(1))

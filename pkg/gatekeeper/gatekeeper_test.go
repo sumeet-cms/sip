@@ -16,9 +16,13 @@ package gatekeeper
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,6 +184,7 @@ func TestGCFAuthMode(t *testing.T) {
 	conf.Registrar.H323.Enabled = true
 	conf.Registrar.Auth.Mode = config.RegistrarAuthHTTP
 	conf.Registrar.Auth.URL = "http://accounts.invalid"
+	conf.Registrar.Auth.Token = "test-token"
 	require.NoError(t, conf.Init())
 	reg, err := registrar.New(conf.Registrar, "NE_test", "api-secret", registrar.NewMemStore(), logger.GetLogger())
 	require.NoError(t, err)
@@ -539,4 +544,80 @@ func TestUDP(t *testing.T) {
 	require.True(t, ok)
 	assert.EqualValues(t, 9, gcf.RequestSeqNum)
 	assert.Equal(t, g.LocalAddr().Port(), gcf.RASAddress.Port())
+}
+
+// An H.323 endpoint registers against the API server's account lookup: the RRQ lookup
+// returns the password its H.235 token is checked against.
+func TestRegisterHTTPAuth(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	var (
+		mu     sync.Mutex
+		broken bool
+		down   bool
+		got    []map[string]string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if down {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req map[string]string
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		got = append(got, req)
+		switch {
+		case req["username"] != "Room A":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"allowed": false}`))
+		case broken:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = w.Write([]byte(`{"allowed": true, "extension": "1001", "display_name": "Room A", "password": "secret"}`))
+		}
+	}))
+	defer srv.Close()
+	auth, err := registrar.NewAuthenticator(config.RegistrarAuthConfig{Mode: config.RegistrarAuthHTTP, URL: srv.URL, Token: token, StaleTTL: time.Minute})
+	require.NoError(t, err)
+	g := newTestGK(t, auth)
+	src := device + ":1719"
+	withToken := func(seq uint16, user, pw string) *h225.RegistrationRequest {
+		m := rrq(seq, h225.DialedDigits("1001"), h225.H323ID(user))
+		m.CryptoTokens = []h225.CryptoH323Token{h235.NewMD5Token(h225.H323ID(user), pw, uint32(testNow.Unix())+uint32(seq))}
+		return m
+	}
+
+	assert.Equal(t, h225.RRJSecurityDenial, rrjReason(t, g.send(t, withToken(1, "Room A", "wrong"), src)))
+	rcf := rcfOf(t, g.send(t, withToken(2, "Room A", "secret"), src))
+	all, _ := g.reg.LookupAll(context.Background(), "1001")
+	require.Len(t, all, 1, "registered as the API server's extension")
+	mu.Lock()
+	assert.Equal(t, "RRQ", got[0]["method"])
+	assert.Equal(t, domain, got[0]["realm"])
+	assert.Equal(t, device, got[0]["source_ip"])
+	mu.Unlock()
+
+	assert.Equal(t, h225.RRJSecurityDenial, rrjReason(t, g.send(t, withToken(3, "Room B", "secret"), "10.0.0.9:1719")), "unknown account")
+
+	// The API server down: the endpoint's keepalives still pass on its last answer.
+	mu.Lock()
+	down = true
+	mu.Unlock()
+	ka := keepAlive(4, rcf.EndpointID)
+	ka.CryptoTokens = []h225.CryptoH323Token{h235.NewMD5Token(h225.H323ID("Room A"), "secret", uint32(testNow.Unix())+4)}
+	rcfOf(t, g.send(t, ka, src))
+	assert.Equal(t, h225.RRJResourceUnavailable, rrjReason(t, g.send(t, withToken(5, "Room C", "x"), "10.0.0.10:1719")), "no kept answer")
+
+	// A broken account is refused, however often, without banning the address.
+	mu.Lock()
+	down, broken = false, true
+	mu.Unlock()
+	for i := range 15 {
+		assert.Equal(t, h225.RRJSecurityDenial, rrjReason(t, g.send(t, withToken(uint16(10+i), "Room A", "secret"), src)))
+	}
+	assert.False(t, g.reg.Banned(device, "someone else"))
 }

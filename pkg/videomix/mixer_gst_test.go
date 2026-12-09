@@ -489,3 +489,54 @@ func TestMixerGridSurvivesCameraStopping(t *testing.T) {
 	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f > before+30 }, 15*time.Second, 50*time.Millisecond,
 		"the grid keeps running while a camera is silent")
 }
+
+// A 1080p canvas sends 1920x1080 in the profile asked for: High's SPS says profile_idc 100.
+func TestMixerHighProfile1080p(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m, err := New(Config{Width: 1920, Height: 1080, FPS: 15, HWAccel: HWAccelNone, Log: logger.NewTestLogger(t)})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	in, err := m.AddInput("track", InputInfo{Owner: "p", Codec: CodecH264})
+	require.NoError(t, err)
+	rtpSource(t, ctx, "smpte", 640, 360, func(p *rtp.Packet) { _ = in.WriteRTP(p) })
+
+	dec := newDecoder(t, ctx)
+	var (
+		mu        sync.Mutex
+		profiles  = map[byte]bool{}
+		spsInSTAP func([]byte)
+	)
+	spsInSTAP = func(b []byte) {
+		for len(b) > 2 {
+			n := int(b[0])<<8 | int(b[1])
+			b = b[2:]
+			if n == 0 || n > len(b) {
+				return
+			}
+			if b[0]&0x1f == 7 && n >= 2 {
+				profiles[b[1]] = true
+			}
+			b = b[n:]
+		}
+	}
+	_, err = m.AddOutput(OutputSpec{Width: 1920, Height: 1080, BitrateKbps: 3000, PacketizationMode: 1, Profile: ProfileHigh}, View{}, func(p *rtp.Packet) {
+		mu.Lock()
+		switch p.Payload[0] & 0x1f {
+		case 7:
+			profiles[p.Payload[1]] = true
+		case 24:
+			spsInSTAP(p.Payload[1:])
+		}
+		mu.Unlock()
+		dec.writeRTP(p)
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f >= 5 }, 20*time.Second, 50*time.Millisecond)
+	_, w, h := dec.stats()
+	assert.Equal(t, 1920, w)
+	assert.Equal(t, 1080, h)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, map[byte]bool{100: true}, profiles, "High (profile_idc 100)")
+}

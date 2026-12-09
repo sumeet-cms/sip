@@ -50,8 +50,17 @@ func TestH323VideoConfig(t *testing.T) {
 	require.True(t, c.PeerSends())
 	require.True(t, c.PeerReceives())
 
+	// What we send follows our channel, not the remote's whole capability: one profile, the
+	// level and frame size lowered to the remote's.
+	vm.PeerReceive = h245.H264{Profiles: h245.H264ProfileBaseline | h245.H264ProfileHigh, Level: 85, MaxFS: 8160}
+	vm.Sent = h245.H264{Profiles: h245.H264ProfileHigh, Level: 71, MaxFS: 3600}
+	c = h323VideoConfig(vm)
+	require.Equal(t, "64001f", c.Params.ProfileLevelID)
+	require.Equal(t, 3600, c.Params.MaxFS)
+
 	vm.Sends = false
 	require.Equal(t, psdp.DirectionSendOnly, h323VideoConfig(vm).PeerDirection, "it only sends")
+	require.Equal(t, "42e028", h323VideoConfig(vm).Params.ProfileLevelID, "without our channel, the remote's capability stands in")
 	vm.Sends, vm.Receives = true, false
 	require.Equal(t, psdp.DirectionRecvOnly, h323VideoConfig(vm).PeerDirection, "it only receives")
 	vm.Sends = false
@@ -111,7 +120,8 @@ func TestH323VideoPorts(t *testing.T) {
 	require.NotNil(t, usConf)
 	require.NotNil(t, epConf)
 	require.Equal(t, psdp.DirectionSendRecv, usConf.PeerDirection)
-	require.EqualValues(t, h323VideoReceiveLevel, usConf.Params.Level(), "what the endpoint receives")
+	require.EqualValues(t, 40, usConf.Params.Level(), "level 4.0: 1080p, what both receive")
+	require.Equal(t, H264ProfileHigh, usConf.Params.ProfileClass(), "High: both prefer and receive it")
 	require.NoError(t, us.ConfigureDirectVideo(usConf))
 	require.NoError(t, ep.ConfigureDirectVideo(epConf))
 	vu, ve := us.Video(), ep.Video()

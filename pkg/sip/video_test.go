@@ -118,26 +118,74 @@ func TestParseH264Fmtp(t *testing.T) {
 	assert.Equal(t, 0, def.PacketizationMode)
 
 	assert.False(t, parseH264Fmtp("profile-level-id=640028").IsBaselineCompatible(), "High")
-	assert.True(t, parseH264Fmtp("profile-level-id=4d401f").IsBaselineCompatible(), "Main with constraint_set1 is Constrained Baseline")
+	assert.True(t, parseH264Fmtp("profile-level-id=4d801f").IsBaselineCompatible(), "Main with constraint_set0 is Constrained Baseline")
+	assert.False(t, parseH264Fmtp("profile-level-id=4d401f").IsBaselineCompatible(), "Main with constraint_set1 is Main")
 }
 
 func TestSelectH264(t *testing.T) {
 	f, ok := selectH264([]h264Format{
 		{pt: 97, params: H264Params{ProfileLevelID: "428016", PacketizationMode: 0}},
 		{pt: 126, params: H264Params{ProfileLevelID: "428016", PacketizationMode: 1}},
-	})
+	}, nil)
 	require.True(t, ok)
 	assert.Equal(t, uint8(126), f.pt, "mode 1 preferred over mode 0")
 
-	f, ok = selectH264([]h264Format{
-		{pt: 100, params: H264Params{ProfileLevelID: "640028", PacketizationMode: 1}},
+	both := []h264Format{
 		{pt: 101, params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 1}},
-	})
+		{pt: 100, params: H264Params{ProfileLevelID: "640028", PacketizationMode: 1}},
+		{pt: 102, params: H264Params{ProfileLevelID: "4d0028", PacketizationMode: 1}},
+	}
+	f, ok = selectH264(both, nil)
 	require.True(t, ok)
-	assert.Equal(t, uint8(101), f.pt, "baseline-compatible preferred")
+	assert.Equal(t, uint8(100), f.pt, "default order: High first, whatever the offer's order")
 
-	_, ok = selectH264([]h264Format{{pt: 99, params: H264Params{PacketizationMode: 2}}})
+	f, ok = selectH264(both, []H264Profile{H264ProfileMain, H264ProfileBaseline})
+	require.True(t, ok)
+	assert.Equal(t, uint8(102), f.pt, "the configured order")
+
+	f, ok = selectH264(both, []H264Profile{H264ProfileBaseline})
+	require.True(t, ok)
+	assert.Equal(t, uint8(101), f.pt, "Baseline only")
+
+	_, ok = selectH264(both[1:2], []H264Profile{H264ProfileBaseline})
+	assert.False(t, ok, "a profile not configured is not accepted")
+
+	f, ok = selectH264([]h264Format{
+		{pt: 97, params: H264Params{ProfileLevelID: "640028", PacketizationMode: 0}},
+		{pt: 96, params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 1}},
+	}, nil)
+	require.True(t, ok)
+	assert.Equal(t, uint8(96), f.pt, "mode 1 before the profile order: only it can take forwarded video")
+
+	f, ok = selectH264([]h264Format{
+		{pt: 110, params: H264Params{ProfileLevelID: "42e01f", PacketizationMode: 1}},
+		{pt: 111, params: H264Params{ProfileLevelID: "42001f", PacketizationMode: 1}},
+	}, nil)
+	require.True(t, ok)
+	assert.Equal(t, uint8(110), f.pt, "the offer's order between equals")
+
+	_, ok = selectH264([]h264Format{{pt: 99, params: H264Params{PacketizationMode: 2}}}, nil)
 	assert.False(t, ok, "interleaved mode is not supported")
+}
+
+func TestH264ProfileClass(t *testing.T) {
+	for plid, want := range map[string]H264Profile{
+		"42e01f": H264ProfileBaseline,
+		"42001f": H264ProfileBaseline,
+		"4d801f": H264ProfileBaseline, // Main with constraint_set0 is Constrained Baseline (RFC 6184 Table 5)
+		"4d001f": H264ProfileMain,
+		"4d401f": H264ProfileMain, // constraint_set1 on Main is not Constrained Baseline
+		"58c01f": H264ProfileBaseline,
+		"640028": H264ProfileHigh,
+		"640c1f": H264ProfileHigh, // Constrained High
+		"f4001f": H264ProfileHigh,
+	} {
+		assert.Equal(t, want, H264Params{ProfileLevelID: plid}.ProfileClass(), plid)
+	}
+	assert.True(t, H264ProfileHigh.decodes(H264ProfileMain))
+	assert.True(t, H264ProfileMain.decodes(H264ProfileBaseline))
+	assert.False(t, H264ProfileBaseline.decodes(H264ProfileHigh))
+	assert.False(t, H264ProfileMain.decodes(H264ProfileHigh))
 }
 
 func TestVideoAnswerCiscoOffer(t *testing.T) {
@@ -155,8 +203,8 @@ func TestVideoAnswerCiscoOffer(t *testing.T) {
 	assert.Equal(t, "video", video.MediaName.Media)
 	assert.Equal(t, m.video.Port(), video.MediaName.Port.Value)
 	assert.Equal(t, []string{"126"}, video.MediaName.Formats, "mode 1 payload type chosen")
-	assert.Equal(t, []string{"126 profile-level-id=428016;packetization-mode=1;max-mbps=108000;max-fs=3600"}, attrValues(video, "fmtp"),
-		"profile and level echoed as offered; our own receive limit (720p30), not the peer's 1080p")
+	assert.Equal(t, []string{"126 profile-level-id=428016;packetization-mode=1;max-mbps=244800;max-fs=8160"}, attrValues(video, "fmtp"),
+		"profile and level echoed as offered; our own receive limit (1080p30)")
 	assert.ElementsMatch(t, []string{"126 ccm fir", "126 nack pli", "126 ccm tmmbr"}, attrValues(video, "rtcp-fb"))
 	assert.Empty(t, attrValues(video, "rtcp-mux"), "not offered, not answered")
 	assert.Equal(t, []string{"main"}, attrValues(video, "content"))
@@ -276,15 +324,21 @@ func TestVideoOffer(t *testing.T) {
 	video := offer.MediaDescriptions[1]
 	assert.Equal(t, "video", video.MediaName.Media)
 	assert.Equal(t, []string{"RTP", "SAVP"}, video.MediaName.Protos)
-	assert.Equal(t, []string{"96", "97"}, video.MediaName.Formats)
+	assert.Equal(t, []string{"98", "100", "96", "97"}, video.MediaName.Formats, "High, Main, Constrained Baseline in mode 1, then mode 0")
 	assert.Equal(t, 0, m.video.Port()%2, "even RTP port")
 	fmtps := attrValues(video, "fmtp")
-	require.Len(t, fmtps, 2)
-	assert.Contains(t, fmtps[0], "packetization-mode=1")
-	assert.Contains(t, fmtps[0], "profile-level-id=42e01f")
-	assert.Contains(t, fmtps[1], "packetization-mode=0")
-	assert.Contains(t, fmtps[0], "max-mbps=108000;max-fs=3600", "peers send us at most 720p30")
+	require.Len(t, fmtps, 4)
+	assert.Contains(t, fmtps[0], "98 profile-level-id=640028;")
+	assert.Contains(t, fmtps[1], "100 profile-level-id=4d0028;")
+	assert.Contains(t, fmtps[2], "96 profile-level-id=42e028;")
+	assert.Contains(t, fmtps[3], "97 profile-level-id=42e028;")
+	assert.Contains(t, fmtps[2], "packetization-mode=1")
+	assert.Contains(t, fmtps[3], "packetization-mode=0")
+	for _, f := range fmtps {
+		assert.Contains(t, f, "max-mbps=244800;max-fs=8160", "peers send us at most 1080p30")
+	}
 	assert.Contains(t, attrValues(video, "rtcp-fb"), "96 ccm fir")
+	assert.Contains(t, attrValues(video, "rtcp-fb"), "98 ccm fir")
 	_, mux := video.Attribute("rtcp-mux")
 	assert.True(t, mux)
 	assert.NotEmpty(t, attrValues(video, "crypto"))
@@ -484,7 +538,7 @@ func TestVideoAnswerRenumberedPayloadType(t *testing.T) {
 
 	head, video, found := strings.Cut(string(answer), "m=video")
 	require.True(t, found)
-	video = strings.NewReplacer(" 96\r\n", " 99\r\n", ":96 ", ":99 ").Replace(video)
+	video = strings.NewReplacer(" 98\r\n", " 99\r\n", ":98 ", ":99 ").Replace(video)
 	require.Contains(t, video, "a=rtpmap:99 H264/90000")
 	require.NoError(t, caller.ProcessAnswer([]byte(head+"m=video"+video)))
 
@@ -494,5 +548,32 @@ func TestVideoAnswerRenumberedPayloadType(t *testing.T) {
 	require.NotNil(t, conf, "video negotiated")
 	assert.Equal(t, uint8(99), conf.PayloadType, "send with the answer's number")
 	assert.Equal(t, uint8(99), conf.receivePT())
-	assert.Equal(t, uint8(videoPTMode1), conf.AltReceivePayloadType, "and also read our offered number")
+	assert.Equal(t, uint8(videoPTHighMode1), conf.AltReceivePayloadType, "and also read the number we offered for High")
+}
+
+// With max_resolution 720p and only Constrained Baseline configured, the offer and answer are what
+// they were before High and 1080p: 96 and 97 at 720p30.
+func TestVideoOfferAnswer720pBaselineOnly(t *testing.T) {
+	opts := &VideoOptions{MaxBitrateKbps: 1500, MaxResolution: VideoResolution720p, Codecs: []H264Profile{H264ProfileBaseline}}
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{IP: newIP("127.0.0.1"), Video: opts}, RoomSampleRate)
+	offerData, err := m.GenerateOffer()
+	require.NoError(t, err)
+	video := parseSDP(t, offerData).MediaDescriptions[1]
+	assert.Equal(t, []string{"96", "97"}, video.MediaName.Formats)
+	for _, f := range attrValues(video, "fmtp") {
+		assert.Contains(t, f, "profile-level-id=42e01f;level-asymmetry-allowed=1;max-mbps=108000;max-fs=3600")
+	}
+
+	// A High-only offer finds no common format.
+	answerer := newTestPort(t, logger.NewTestLogger(t), newTestConn(2), &MediaOptions{IP: newIP("127.0.0.1"), Video: opts}, RoomSampleRate)
+	highOnly := strings.NewReplacer("profile-level-id=428016", "profile-level-id=640028").Replace(ciscoVideoOffer)
+	answer, err := answerer.GenerateAnswer(crlfSDP(highOnly))
+	require.NoError(t, err)
+	assert.Contains(t, string(answer), "m=video 0 ", "video rejected, the call goes on")
+
+	// The answer's limits follow max_resolution.
+	answerer2 := newTestPort(t, logger.NewTestLogger(t), newTestConn(3), &MediaOptions{IP: newIP("127.0.0.1"), Video: opts}, RoomSampleRate)
+	answer, err = answerer2.GenerateAnswer(crlfSDP(ciscoVideoOffer))
+	require.NoError(t, err)
+	assert.Contains(t, string(answer), "a=fmtp:126 profile-level-id=428016;packetization-mode=1;max-mbps=108000;max-fs=3600")
 }

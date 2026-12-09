@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -76,6 +77,21 @@ type videoForwarder struct {
 
 	forwarded uint64
 	switches  uint64
+
+	// decodes is the H.264 profile class the endpoint negotiated; empty accepts any stream.
+	// A room source whose parameter sets need more is not forwarded: onUndecodable is called once
+	// for it, and its packets are dropped.
+	decodes       H264Profile
+	onUndecodable func(sourceID string)
+	undecodable   map[string]bool
+}
+
+// spsProfileClass returns the profile class of an SPS NAL unit (header byte included).
+func spsProfileClass(sps []byte) (H264Profile, bool) {
+	if len(sps) < 4 {
+		return "", false
+	}
+	return H264Params{ProfileLevelID: fmt.Sprintf("%02x%02x%02x", sps[1], sps[2], sps[3])}.ProfileClass(), true
 }
 
 func newVideoForwarder(out videoRTPWriter, requestKeyframe func(sourceID string), onSwitched func(prev, cur string)) *videoForwarder {
@@ -217,6 +233,30 @@ func (f *videoForwarder) WriteRTP(sourceID string, p *rtp.Packet) error {
 		return nil // padding-only probe from the SFU
 	}
 	f.mu.Lock()
+	if f.decodes != "" && !isComposedSource(sourceID) {
+		if f.undecodable[sourceID] {
+			f.mu.Unlock()
+			return nil
+		}
+		if info := inspectH264(p.Payload); info.sps != nil {
+			if class, ok := spsProfileClass(info.sps); ok && !f.decodes.decodes(class) {
+				if f.undecodable == nil {
+					f.undecodable = make(map[string]bool)
+				}
+				f.undecodable[sourceID] = true
+				cb := f.onUndecodable
+				f.mu.Unlock()
+				if f.log != nil {
+					f.log.Infow("room video needs a decoder the SIP endpoint lacks, sending it transcoded",
+						"source", sourceID, "streamProfile", class, "endpointProfile", f.decodes)
+				}
+				if cb != nil {
+					cb(sourceID)
+				}
+				return nil
+			}
+		}
+	}
 	var (
 		switched bool
 		prev     string

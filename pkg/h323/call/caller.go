@@ -371,6 +371,10 @@ func (c *Caller) RequestVideoFastUpdate() {
 // OnVideoFastUpdate sets what to call when the endpoint asks us for a full picture.
 func (c *Caller) OnVideoFastUpdate(fn func()) { c.h245.onFastUpdate.Store(&fn) }
 
+// OnVideoBitRate sets what to call when the most we may send changes after video started (H.245
+// flow control or a new capability set), in bit/s; 0 means no limit.
+func (c *Caller) OnVideoBitRate(fn func(bps int)) { c.h245.onBitRate.Store(&fn) }
+
 // SendDigit sends a DTMF digit with an H.245 user input indication.
 func (c *Caller) SendDigit(d string) { c.sendH245(h245.EncodeUserInput(d)) }
 

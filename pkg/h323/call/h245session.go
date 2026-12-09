@@ -44,6 +44,9 @@ type h245Session struct {
 	onDTMF     func(digits string)
 	// onFastUpdate is called when the remote asks us for a full video picture.
 	onFastUpdate atomic.Pointer[func()]
+	// onBitRate is called with the most we may send in bit/s (0: no limit) when it changes after
+	// video started.
+	onBitRate atomic.Pointer[func(int)]
 
 	mu         sync.Mutex
 	tcsSeq     uint8
@@ -153,6 +156,7 @@ func (s *h245Session) handle(msgs []*h245.Message) [][]byte {
 			s.mu.Lock()
 			if !m.TCS.Empty {
 				s.remoteTCS = m.TCS
+				s.bitRateChangedLocked()
 			}
 			out = append(out, s.maybeOpenLocked()...)
 			s.mu.Unlock()

@@ -46,3 +46,66 @@ func TestSendBitRateFollowsLatestCaps(t *testing.T) {
 	s.remoteTCS = tcsWithVideo(0)
 	require.Equal(t, 2048000, s.sendBitRateLocked(), "no remote limit: our cap and flow control")
 }
+
+// The remote's capability set may list H.264 several times (a Poly lists Baseline and High with
+// their own levels): our channel uses our most preferred profile it receives, with that
+// capability's level and limits.
+func TestOpenVideoPicksPreferredProfile(t *testing.T) {
+	s := newH245Session(logger.GetLogger(), false)
+	s.local = &localMedia{Video: &LocalVideo{
+		Send:   h245.H264{Profiles: h245.H264ProfileBaseline | h245.H264ProfileMain | h245.H264ProfileHigh, Level: 85, MaxBitRate: 4096000},
+		Prefer: []int{h245.H264ProfileHigh, h245.H264ProfileMain, h245.H264ProfileBaseline},
+	}}
+	s.remoteTCS = &h245.TerminalCapabilitySet{Video: []h245.H264{
+		{Profiles: h245.H264ProfileBaseline, Level: 85, MaxBitRate: 4096000},
+		{Profiles: h245.H264ProfileHigh, Level: 71, MaxFS: 3600, MaxBitRate: 2048000},
+	}}
+	peer, bit, ok := s.pickRemoteH264Locked()
+	require.True(t, ok)
+	require.Equal(t, h245.H264ProfileHigh, bit)
+	require.Equal(t, 71, peer.Level)
+
+	s.openVideoLocked(videoChannel, 1)
+	require.Equal(t, h245.H264ProfileHigh, s.video.ourSent.Profiles, "one profile, our preferred")
+	require.Equal(t, 71, s.video.ourSent.Level, "lowered to the High capability's level")
+	require.Equal(t, 3600, s.video.ourSent.MaxFS)
+	require.Equal(t, "64001f", s.video.ourSent.ProfileLevelID())
+
+	// In mode 0 we keep to Baseline when the remote receives it.
+	s.openVideoLocked(videoChannel+1, 0)
+	require.Equal(t, h245.H264ProfileBaseline, s.video.ourSent.Profiles)
+
+	// Baseline only configured: the High capability is passed over.
+	s.local.Video.Prefer = []int{h245.H264ProfileBaseline}
+	s.local.Video.Send.Profiles = h245.H264ProfileBaseline
+	_, bit, _ = s.pickRemoteH264Locked()
+	require.Equal(t, h245.H264ProfileBaseline, bit)
+}
+
+// Flow control after video started reaches the call's video: it used to be read only once.
+func TestFlowControlAfterVideoStarted(t *testing.T) {
+	s := newH245Session(logger.GetLogger(), false)
+	s.local = &localMedia{Video: &LocalVideo{Send: h245.H264{MaxBitRate: 2048000}}}
+	s.remoteTCS = tcsWithVideo(2112000)
+	s.video.ourChannel = videoChannel
+	got := make(chan int, 4)
+	fn := func(bps int) { got <- bps }
+	s.onBitRate.Store(&fn)
+
+	s.onFlowControl(videoChannel, &h245.FlowControl{MaxBitRate: 768000})
+	require.Equal(t, 768000, <-got)
+
+	s.onFlowControl(videoChannel, &h245.FlowControl{MaxBitRate: 768000})
+	select {
+	case r := <-got:
+		t.Fatalf("unchanged rate reported again: %d", r)
+	default:
+	}
+
+	s.onFlowControl(videoChannel+5, &h245.FlowControl{MaxBitRate: 64000})
+	select {
+	case r := <-got:
+		t.Fatalf("another channel's flow control reported: %d", r)
+	default:
+	}
+}

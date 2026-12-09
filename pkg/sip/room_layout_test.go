@@ -57,7 +57,7 @@ func TestRoomLayoutFollowsJoinsAndLeaves(t *testing.T) {
 	r.Subscribe() // the call is answered
 
 	comp := &fakeComposite{}
-	r.SetVideoOutput(&fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start, true)
+	r.SetVideoOutput(&fakeVideoOut{}, videoOutSettings{Tier: tier720p, Composite: comp.start, GridWhenGroup: true})
 	vo := r.videoOut.Load()
 	require.NotNil(t, vo)
 	// This SDK room has no connection, so its publications cannot subscribe: the selector keeps
